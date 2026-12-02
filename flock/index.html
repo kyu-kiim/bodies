@@ -94,10 +94,11 @@ const params = {
 const PRESETS = {
   bodies: { count: 200, vision: 60, alignment: 1.8, bias: 1.5, cohesion: 1.0, separation: 1.5, maxForce: 0.2,
     minSpeed: 1, maxSpeed: 4, drag: 0.005, noise: 0.5, accuracyPower: 7, scale: 0.55, spacing: 2.0, choreoStrength: 1.0, choreoSplit: 0, choreoSwirl: 0.6, choreoTrail: 2.5, choreoRange: 1.0 },
-  murmur: { count: 2000, vision: 20, alignment: 1.6, bias: 1.0, cohesion: 0.35, separation: 1.0, maxForce: 0.12,
-    minSpeed: 2, maxSpeed: 4, drag: 0.005, noise: 0.3, accuracyPower: 7, scale: 0.14, spacing: 1.0,
-    topoK: 10, sepRadius: 8, flatten: 1.0,
-    choreoStrength: 0.8, choreoSplit: 1.0, choreoSwirl: 0.25, choreoTrail: 2.5, choreoRange: 0.55 },
+  // 찌르레기 원리(개수 기반 이웃, 짧은 분리, 납작함, 속도 폭 1:2)를 기존 bodies 조향·책 스프레드 움직임에 적용
+  murmur: { count: 600, vision: 40, alignment: 1.8, bias: 1.5, cohesion: 1.0, separation: 1.5, maxForce: 0.2,
+    minSpeed: 2, maxSpeed: 4, drag: 0.005, noise: 0.5, accuracyPower: 7, scale: 0.32, spacing: 1.6,
+    topoK: 8, sepRadius: 14, flatten: 1.0,
+    choreoStrength: 1.0, choreoSplit: 0, choreoSwirl: 0.6, choreoTrail: 2.5, choreoRange: 1.0 },
 };
 Object.assign(params, PRESETS[params.model]);
 
@@ -499,8 +500,7 @@ function updateChoreo(dt) {
   leaderAt(c.t); c.x = _lp[0]; c.y = _lp[1]; c.z = _lp[2];
   // 호흡: 천천히 모였다(1) 느슨해졌다(0.4)를 반복
   const ph = params.choreoBreath > 0 ? Math.sin((simT * Math.PI * 2) / params.choreoBreath) : 1;
-  // (머머레이션은 당김을 거의 일정하게 두고 꼬리 길이만 호흡 — 당김이 약해지면 작은 덩어리로 쪼개짐)
-  c.pull = params.model === 'murmur' ? 0.9 + 0.1 * (0.5 + 0.5 * ph) : 0.4 + 0.6 * (0.5 + 0.5 * ph);
+  c.pull = 0.4 + 0.6 * (0.5 + 0.5 * ph);
   // 흩어질 때는 꼬리가 길게, 모일 때는 짧게
   c.trail = params.choreoTrail * (1.25 - 0.75 * (0.5 + 0.5 * ph));
   // 소용돌이 방향은 노이즈로 천천히 뒤집힘
@@ -586,7 +586,7 @@ function stepBoids(delta) {
   const mouseForce = Math.max((maxSpeed * maxForce * (alignment + cohesion + separation + 1)) / 16, 0);
   const useMouse = params.mouseFollow && mouse.over && performance.now() - mouse.moved < params.choreoIdle * 1000;
   const cw = choreo.w * params.choreoStrength * choreo.pull, sw = choreo.swirl;
-  if (params.model === 'murmur' && cw > 0.001) buildSheet();
+  if (params.model === 'murmur' && params.choreoSplit > 0 && cw > 0.001) buildSheet();
   const candS = new Int32Array(27), candE = new Int32Array(27);
   const murmur = params.model === 'murmur';
   const K = Math.max(1, Math.min(16, params.topoK | 0)), sepR = params.sepRadius;
@@ -630,7 +630,9 @@ function stepBoids(delta) {
         let alx = 0, aly = 0, alz = 0, csx = 0, csy = 0, csz = 0, spx = 0, spy = 0, spz = 0, ns = 0;
         for (let t = 0; t < nk; t++) {
           const j3 = kJ[t] * 3;
-          alx += V[j3]; aly += V[j3 + 1]; alz += V[j3 + 2];
+          // 정렬: 기존 bodies와 같이 bias^(속도 내적) 가중
+          const b = bias ** Math.min(300, V[j3] * vx + V[j3 + 1] * vy + V[j3 + 2] * vz);
+          alx += V[j3] * b; aly += V[j3 + 1] * b; alz += V[j3 + 2] * b;
           csx += P[j3]; csy += P[j3 + 1]; csz += P[j3 + 2];
           const d = Math.sqrt(kD[t]);
           if (d < sepR) {
@@ -723,7 +725,7 @@ function stepBoids(delta) {
       else { accx += mx; accy += my; accz += mz; }
     }
     // ---------- 군무: 리더를 향해 + 리더 주위를 돎 ----------
-    if (cw > 0.001 && murmur) {
+    if (cw > 0.001 && murmur && params.choreoSplit > 0) {
       // 머머레이션: 개체마다 '움직이는 면' 위의 자기 자리(꼬리 위치 × 두 리더 사이 위치)를 스프링처럼 따라감.
       // 면이 늘어나면 성기고, 접히거나 눌리면 빽빽해져 사진 같은 밀도 차이가 생긴다.
       sheetAt(i);
