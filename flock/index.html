@@ -104,8 +104,8 @@ const PRESETS = {
   //  - 이웃 7마리(위상적), 최소 간격 ≈ 날개폭, 최근접 거리 ≈ 1.7~3.7 날개폭
   //  - 무리는 판이 아니라 두께:폭:길이 ≈ 1:2.8:5.6 (여기서는 약 1:2.2:3.9), 면은 지면과 나란히, 선회 시 기울어짐
   //  - 리더도 대부분 수평으로 이동, 소용돌이는 수직축 둘레(잠자리 위 선회)
-  murmur: { count: 600, vision: 40, alignment: 1.8, bias: 1.5, cohesion: 1.2, separation: 1.5, maxForce: 0.2,
-    minSpeed: 2, maxSpeed: 4, drag: 0.005, noise: 0.5, accuracyPower: 7, scale: 0.32, spacing: 1.6,
+  murmur: { count: 3000, vision: 24, alignment: 1.8, bias: 1.5, cohesion: 1.2, separation: 1.5, maxForce: 0.2,
+    minSpeed: 2, maxSpeed: 4, drag: 0.005, noise: 0.5, accuracyPower: 7, scale: 0.18, spacing: 0.9,
     topoK: 7, sepRadius: 20, flatten: 0.7, blindAngle: 60,
     choreoStrength: 1.0, choreoSplit: 0, choreoSwirl: 0.6, choreoTrail: 1.5, choreoRange: 1.0, choreoVertical: 0.25 },
 };
@@ -433,6 +433,11 @@ function wave(p) {
 // setMag(maxSpeed) − vel, 크기를 maxForce로 제한 (V2D.setMag / V2D.max와 동일)
 const _st = [0, 0, 0];
 const kD = new Float64Array(16), kJ = new Int32Array(16);
+const NB = new Int32Array(MAX * 16), NBn = new Uint8Array(MAX);
+let nbFrame = 0;
+// 3×3×3 이웃 칸을 가운데부터 가까운 순서로
+const OFF27 = (() => { const o = []; for (let z = -1; z <= 1; z++) for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) o.push([x, y, z]);
+  o.sort((a, b) => (a[0] ** 2 + a[1] ** 2 + a[2] ** 2) - (b[0] ** 2 + b[1] ** 2 + b[2] ** 2)); return Int8Array.from(o.flat()); })();
 // 개체의 '기울어진 위쪽': 하늘의 위(up)를 진행 방향 축으로 bank만큼 돌린 것.
 // 찌르레기 무리는 평소엔 지면과 나란히 날다가, 선회할 때 무리의 면이 선회 방향으로 기운다 (Ballerini 외 2008)
 const _bn = [0, 1, 0];
@@ -627,6 +632,7 @@ function stepBoids(delta) {
   if (params.model === 'murmur' && params.choreoSplit > 0 && cw > 0.001) buildSheet();
   const candS = new Int32Array(27), candE = new Int32Array(27);
   const murmur = params.model === 'murmur';
+  nbFrame ^= 1;
   const K = Math.max(1, Math.min(16, params.topoK | 0)), sepR = params.sepRadius;
   // 뒤쪽 사각의 반각 cos² (60° 사각 → 반각 30° → 0.75)
   const blindC = params.blindAngle > 0 ? Math.cos(THREE.MathUtils.degToRad(params.blindAngle / 2)) ** 2 : 0;
@@ -644,14 +650,18 @@ function stepBoids(delta) {
 
     if (murmur && s > 0) {
       // ---------- 머머레이션: 위상적(topological) 이웃 — 거리와 상관없이 가장 가까운 K마리 ----------
-      const cx = Math.floor(px / s), cy = Math.floor(py / s), cz = Math.floor(pz / s);
+      // 최적화: 이웃 목록은 2프레임마다 새로 찾고(개체를 반씩 번갈아), 그 사이에는 저장된 목록으로 힘만 다시 계산.
+      // 찌르레기의 반응 지연(수십 ms)보다 짧은 간격이라 움직임 차이는 거의 없고 계산은 약 절반.
       let nk = 0;
-      for (let dz = -1; dz <= 1; dz++) {
-        const zz = cz + dz; if (zz < 0 || zz >= gLays) continue;
-        for (let dy = -1; dy <= 1; dy++) {
-          const yy = cy + dy; if (yy < 0 || yy >= gRows) continue;
-          for (let dx = -1; dx <= 1; dx++) {
-            const xx = cx + dx; if (xx < 0 || xx >= gCols) continue;
+      const nb = i * 16;
+      if (((i + nbFrame) & 1) === 0 || NBn[i] === 0) {
+      const cx = Math.floor(px / s), cy = Math.floor(py / s), cz = Math.floor(pz / s);
+      for (let oi = 0; oi < 81; oi += 3) {
+        // 자기 칸부터 가까운 칸 순서로 → 가까운 K개가 빨리 채워져 먼 후보를 일찍 버림
+        const xx = cx + OFF27[oi], yy = cy + OFF27[oi + 1], zz = cz + OFF27[oi + 2];
+        if (xx < 0 || xx >= gCols || yy < 0 || yy >= gRows || zz < 0 || zz >= gLays) continue;
+        {
+          {
             const h = (zz * gRows + yy) * gCols + xx;
             for (let q = cellStart[h], qe = cellStart[h + 1]; q < qe; q++) {
               const j = sorted[q]; if (j === i) continue;
@@ -667,6 +677,19 @@ function stepBoids(delta) {
               kD[t] = d2; kJ[t] = j;
             }
           }
+        }
+      }
+      for (let t = 0; t < nk; t++) NB[nb + t] = kJ[t];
+      NBn[i] = nk;
+      } else {
+        // 저장된 이웃으로: 현재 위치 기준 거리만 다시 계산 (경계를 넘어 멀어진 이웃은 제외)
+        const lim2 = 4 * s * s;
+        for (let t = 0, m = NBn[i]; t < m; t++) {
+          const j = NB[nb + t], j3 = j * 3;
+          const ox = P[j3] - px, oy = P[j3 + 1] - py, oz = P[j3 + 2] - pz;
+          const d2 = ox * ox + oy * oy + oz * oz;
+          if (d2 > lim2) continue;
+          kJ[nk] = j; kD[nk] = d2; nk++;
         }
       }
       if (nk > 0) {
@@ -1124,6 +1147,16 @@ function captureScreen() {
     renderer.setSize(innerWidth, innerHeight);
   }
 }
+// ---- 성능 (전시용 Mac mini 점검) ----
+const perfInfo = { fps: 60, cpuMs: 0, fpsText: '', cpuText: '', pixelRatio: Math.min(devicePixelRatio, 2) };
+const fP = gui.addFolder('성능');
+fP.add(perfInfo, 'fpsText').name('초당 프레임').listen().disable();
+fP.add(perfInfo, 'cpuText').name('프레임당 계산').listen().disable();
+fP.add(perfInfo, 'pixelRatio', { '1 (가장 가벼움)': 1, '1.5': 1.5, '2 (레티나 선명)': 2 }).name('렌더 해상도').onChange((v) => {
+  renderer.setPixelRatio(v); renderer.setSize(innerWidth, innerHeight);
+});
+fP.close();
+
 const fCap = gui.addFolder('화면 캡쳐');
 fCap.add(capture, 'scale', { '1배 (화면 그대로)': 1, '2배': 2, '3배': 3, '4배 (인쇄용)': 4 }).name('해상도 배율');
 fCap.add(capture, 'transparent').name('배경 투명하게');
@@ -1150,27 +1183,39 @@ addEventListener('resize', () => {
 });
 
 let simT = 0;
+const PROF = location.search.includes('debug');
+const prof = { sim: 0, inst: 0, n: 0 };
 function frame(dt) {
   simT += dt;
+  const t0 = PROF ? performance.now() : 0;
   checkCamera();
   updateMouse();
   updateChoreo(dt);
   stepBoids(Math.min(dt * 60, 2)); // 원본 ticker delta (60fps = 1, 최대 2)
+  const t1 = PROF ? performance.now() : 0;
   updateInstances(dt);
+  if (PROF) { prof.sim += t1 - t0; prof.inst += performance.now() - t1; prof.n++; }
 }
 if (location.search.includes('debug')) window.__flock = {
-  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo,
+  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof,
   // 검증용: 고정 dt로 n프레임 진행
   step(n, dt = 1 / 60) { for (let k = 0; k < n; k++) frame(dt); },
 };
 reassignTypes();
 const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
+  const raw = clock.getDelta();
   // 탭 전환 등으로 프레임이 크게 끊겨도 튀지 않도록 dt 상한
-  const dt = THREE.MathUtils.clamp(clock.getDelta(), 1 / 240, 1 / 30);
+  const dt = THREE.MathUtils.clamp(raw, 1 / 240, 1 / 30);
+  const t0 = performance.now();
   controls.update();
   frame(dt);
   renderer.render(scene, camera);
+  // 성능 표시 (부드럽게 평균)
+  if (raw > 0) perfInfo.fps += (1 / raw - perfInfo.fps) * 0.05;
+  perfInfo.cpuMs += (performance.now() - t0 - perfInfo.cpuMs) * 0.05;
+  perfInfo.fpsText = perfInfo.fps.toFixed(0) + ' fps';
+  perfInfo.cpuText = perfInfo.cpuMs.toFixed(1) + ' ms (16.7 이하면 60fps)';
 });
 </script>
 </body>
