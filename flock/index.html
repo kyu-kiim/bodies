@@ -51,7 +51,11 @@ const params = {
   topoK: 7,            // 머머레이션: 가장 가까운 k마리에만 반응 (찌르레기 관측값 6~7)
   sepRadius: 9,        // 머머레이션: 분리가 작동하는 거리(px) — 짧고 약해야 밀도 차이가 생김
   flatten: 0.6,
-  blindAngle: 60,      // 머머레이션: 뒤쪽 사각 (도). 찌르레기 시야 약 300°        // 머머레이션: 위아래 움직임 억제 → 얇은 판 모양 (접힌 곳이 진하게 보임)
+  blindAngle: 60,
+  flattenAuto: true,   // 머머레이션: 납작함이 주기에 따라 계속 변함 (실제 무리처럼 둥근 덩어리 ↔ 얇은 판)
+  flattenMin: 0,
+  flattenMax: 1,
+  flattenPeriod: 24,   // 한 번 오가는 대략의 주기(초). 두 사인을 겹쳐 매번 조금씩 다르게      // 머머레이션: 뒤쪽 사각 (도). 찌르레기 시야 약 300°        // 머머레이션: 위아래 움직임 억제 → 얇은 판 모양 (접힌 곳이 진하게 보임)
   // 군집 (원본 opt.js 기본값)
   count: 200,
   vision: 60,          // 주변 개체 인식 반경
@@ -522,6 +526,12 @@ const blendW = Float32Array.from({ length: MAX }, () => Math.sin(Math.random() *
 const lag = Float32Array.from({ length: MAX }, () => Math.random() ** 1.5); // 대부분 앞쪽, 일부가 꼬리
 function updateChoreo(dt) {
   const c = choreo;
+  // 납작함 자동 변화: 서로 맞지 않는 두 주기를 겹쳐 반복이 잘 보이지 않게 (0~1로 정규화)
+  if (params.flattenAuto && params.flattenPeriod > 0) {
+    const T = params.flattenPeriod, ph = (simT * TAU) / T;
+    const w = 0.5 + 0.5 * (0.65 * Math.sin(ph) + 0.35 * Math.sin(ph * 0.618 + 1.7));
+    params.flatten = Math.round((params.flattenMin + (params.flattenMax - params.flattenMin) * w) * 1000) / 1000;
+  }
   _upC.set(0, 1, 0).applyQuaternion(SIM_Q_INV);
   c.t += dt * params.choreoSpeed;
   leaderAt(c.t); c.x = _lp[0]; c.y = _lp[1]; c.z = _lp[2];
@@ -1018,7 +1028,11 @@ function applyPreset(m) {
 fF.add(params, 'model', { '머머레이션 (찌르레기)': 'murmur', '기존 bodies 모델': 'bodies' }).name('모델').onChange(applyPreset);
 fF.add(params, 'topoK', 1, 16, 1).name('[머머] 반응하는 이웃 수 k');
 fF.add(params, 'sepRadius', 1, 40, 0.5).name('[머머] 분리 거리 (px)');
-fF.add(params, 'flatten', 0, 2, 0.01).name('[머머] 납작함 (0=둥근 덩어리)');
+fF.add(params, 'flatten', 0, 2, 0.01).name('[머머] 납작함 (0=둥근 덩어리)').listen();
+fF.add(params, 'flattenAuto').name('[머머] 납작함 자동 변화');
+fF.add(params, 'flattenMin', 0, 2, 0.01).name('[머머] 납작함 최소');
+fF.add(params, 'flattenMax', 0, 2, 0.01).name('[머머] 납작함 최대');
+fF.add(params, 'flattenPeriod', 4, 120, 1).name('[머머] 납작함 주기 (초)');
 fF.add(params, 'blindAngle', 0, 180, 1).name('[머머] 뒤쪽 사각 (°)');
 fF.add(params, 'count', 1, MAX, 1).name('개체 수').onChange((v) => {
   for (let i = mesh.count; i < v; i++) resetBoid(i); // 새로 생긴 개체는 원본처럼 임의 위치에서 시작
