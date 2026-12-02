@@ -7,13 +7,8 @@
 <style>
   html, body { margin: 0; height: 100%; background: #cdcbcb; overflow: hidden; }
   canvas { display: block; }
-  body.hide-ui .lil-gui, body.hide-ui #hint, body.hide-ui #toast, body.hide-ui #handPreview { display: none !important; }
+  body.hide-ui .lil-gui, body.hide-ui #toast, body.hide-ui #handPreview { display: none !important; }
   body.hide-ui { cursor: none; }
-  #hint {
-    position: fixed; left: 12px; bottom: 10px;
-    font: 11px/1.4 -apple-system, BlinkMacSystemFont, sans-serif;
-    color: rgba(255,255,255,.35); user-select: none; pointer-events: none;
-  }
   #toast {
     position: fixed; left: 50%; bottom: 36px; transform: translateX(-50%);
     font: 12px/1.4 -apple-system, BlinkMacSystemFont, sans-serif;
@@ -31,7 +26,6 @@
 </script>
 </head>
 <body>
-<div id="hint">카메라 손 인식: 손 방향 → 군집이 따라옴 · 주먹/편 손 → 모임/퍼짐 · 드래그: 카메라 회전 · 휠: 줌 · 이미지 드롭 → 빈 타입(A, B, C…)에 차례로 · C: 손 인식 켜기/끄기 · P: 화면 캡쳐 · H: UI 숨기기 · F: 전체 화면</div>
 <script type="module">
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
@@ -439,7 +433,7 @@ const hand = {
 let handLM = null, handVideo = null, handStream = null, handLastT = -1;
 const handCanvas = document.createElement('canvas');
 handCanvas.id = 'handPreview'; handCanvas.width = 192; handCanvas.height = 144;
-handCanvas.style.cssText = 'position:fixed;left:12px;bottom:36px;width:192px;height:144px;border-radius:6px;opacity:.85;display:none;z-index:5;background:#111';
+handCanvas.style.cssText = 'position:fixed;left:12px;bottom:12px;width:192px;height:144px;border-radius:6px;opacity:.85;display:none;z-index:5;background:#111';
 document.body.appendChild(handCanvas);
 const hctx = handCanvas.getContext('2d');
 
