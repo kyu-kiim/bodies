@@ -439,7 +439,8 @@ const hand = {
   linkOpacity: 0.9,
   linkWidth: 2.2,        // 연결선 심 굵기 (px) — 주변에 네온 번짐이 더해짐
   linkGlow: 1,           // 네온 번짐 세기
-  leaderColor: '#ff1fd2',// 리더 테두리 원 색 (네온)
+  leaderColor: '#2bff6e',// 연결선·리더 원 색 (네온 그린 하나로 통일)
+  ringRadius: 14,        // 리더 원 반지름 (px)
   ring: true,            // 리더 바깥 테두리 원
 };
 let handLM = null, handVideo = null, handStream = null, handLastT = -1;
@@ -1340,7 +1341,7 @@ function updateLinks(dt) {
       const v = q * 4 + k;
       lkA[v * 3] = ax; lkA[v * 3 + 1] = ay; lkA[v * 3 + 2] = az;
       lkB[v * 3] = bx; lkB[v * 3 + 1] = by; lkB[v * 3 + 2] = bz;
-      const A = ia < 0 ? leaderRGB : NEON, oa = ia < 0 ? 0 : ia * 3, B = ib < 0 ? leaderRGB : NEON, ob = ib < 0 ? 0 : ib * 3;
+      const A = leaderRGB, oa = 0, B = leaderRGB, ob = 0; // 색 통일 (개체별 네온색 대신)
       lkCA[v * 4] = A[oa]; lkCA[v * 4 + 1] = A[oa + 1]; lkCA[v * 4 + 2] = A[oa + 2]; lkCA[v * 4 + 3] = aa;
       lkCB[v * 4] = B[ob]; lkCB[v * 4 + 1] = B[ob + 1]; lkCB[v * 4 + 2] = B[ob + 2]; lkCB[v * 4 + 3] = ab;
     }
@@ -1391,24 +1392,18 @@ const ringMat = new THREE.ShaderMaterial({
   vertexShader: `uniform vec2 uRes; uniform float uR; varying vec2 vP;
     void main() {
       vec4 c = projectionMatrix * modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-      float ext = uR * 1.6 + 24.0;
+      float ext = uR + 8.0;
       vP = position.xy * ext;            // px
       c.xy += position.xy * ext / uRes * c.w;
       gl_Position = c;
     }`,
   fragmentShader: `uniform float uR, uOp, uLw, uT; uniform vec3 uCol; varying vec2 vP;
     void main() {
-      float r = length(vP);
-      float d = abs(r - uR);
-      float core = 1.0 - smoothstep(uLw - 0.7, uLw + 0.7, d);
-      float glow = exp(-d * d / (2.0 * 7.0 * 7.0)) * 0.6;
-      // 바깥으로 퍼져나가는 두 번째 물결
-      float wr = uR * (1.0 + fract(uT * 0.45) * 0.6), wd = abs(r - wr);
-      float wave = exp(-wd * wd / 8.0) * (1.0 - fract(uT * 0.45)) * 0.5;
-      float dot_ = 1.0 - smoothstep(2.5, 4.0, r); // 리더 중심 점
-      float a = uOp * max(max(core, glow), max(wave, dot_));
+      // 번짐 없이 얇은 원 둘레만
+      float d = abs(length(vP) - uR);
+      float a = uOp * (1.0 - smoothstep(uLw - 0.6, uLw + 0.6, d));
       if (a < 0.004) discard;
-      gl_FragColor = vec4(mix(uCol, vec3(1.0), max(core, dot_) * 0.45), a);
+      gl_FragColor = vec4(uCol, a);
       #include <colorspace_fragment>
     }`,
 });
@@ -1421,10 +1416,8 @@ function updateRing(dt) {
   ring.position.set(_lw[0], _lw[1], _lw[2]);
   const pr = renderer.getPixelRatio();
   renderer.getDrawingBufferSize(ringMat.uniforms.uRes.value).multiplyScalar(0.5);
-  ringMat.uniforms.uT.value += dt;
-  const breathe = 1 + 0.06 * Math.sin(ringMat.uniforms.uT.value * 2.2);
-  ringMat.uniforms.uR.value = THREE.MathUtils.lerp(26, 72, hand.open) * breathe * pr;
-  ringMat.uniforms.uLw.value = 1.2 * pr;
+  ringMat.uniforms.uR.value = hand.ringRadius * pr;
+  ringMat.uniforms.uLw.value = 0.75 * pr;
   ringMat.uniforms.uCol.value.set(hand.leaderColor);
   ringMat.uniforms.uOp.value = links.op;
 }
@@ -1750,7 +1743,8 @@ fH.add(hand, 'linkOpacity', 0, 1, 0.01).name('연결선 진하기');
 fH.add(hand, 'linkWidth', 0.5, 6, 0.1).name('연결선 굵기 (px)');
 fH.add(hand, 'linkGlow', 0, 2, 0.01).name('네온 번짐');
 fH.add(hand, 'ring').name('리더 테두리 원');
-fH.addColor(hand, 'leaderColor').name('리더 색');
+fH.add(hand, 'ringRadius', 4, 60, 1).name('리더 원 반지름 (px)');
+fH.addColor(hand, 'leaderColor').name('연결선·리더 색');
 fH.add(hand, 'preview').name('카메라 미리보기').onChange((v) => { handCanvas.style.display = v && hand.enabled ? 'block' : 'none'; });
 if (hand.enabled) startHand(); // 기본: 시작하자마자 카메라 손 인식
 
