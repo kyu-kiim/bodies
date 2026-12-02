@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Spread Flock</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  html, body { margin: 0; height: 100%; background: #cdcbcb; overflow: hidden; }
   canvas { display: block; }
   body.hide-ui .lil-gui, body.hide-ui #hint, body.hide-ui #toast, body.hide-ui #handPreview { display: none !important; }
   body.hide-ui { cursor: none; }
@@ -40,7 +40,7 @@ import GUI from 'three/addons/libs/lil-gui.module.min.js';
 // =====================================================================
 // 파라미터
 // =====================================================================
-const MAX = 3000;          // 최대 개체 수 (버퍼는 한 번만 할당)
+const MAX = 8000;          // 최대 개체 수 (버퍼는 한 번만 할당)
 const TYPE_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
 
 // 군집 파라미터는 기존 bodies 사이트(js/opt.js)의 기본값을 그대로 사용한다.
@@ -94,7 +94,7 @@ const params = {
   // 시각
   scale: 0.55,         // 스프레드 크기 (1 = 280 × 220mm 실제 비율 기준 크기)
   light: 1.0,
-  background: '#000000',
+  background: '#cdcbcb',
 };
 // 모델별 기본값. 머머레이션: 개체 수를 늘리고 스프레드를 작게, 분리는 짧게, 속도 폭은 1:2
 const PRESETS = {
@@ -104,7 +104,7 @@ const PRESETS = {
   //  - 이웃 7마리(위상적), 최소 간격 ≈ 날개폭, 최근접 거리 ≈ 1.7~3.7 날개폭
   //  - 무리는 판이 아니라 두께:폭:길이 ≈ 1:2.8:5.6 (여기서는 약 1:2.2:3.9), 면은 지면과 나란히, 선회 시 기울어짐
   //  - 리더도 대부분 수평으로 이동, 소용돌이는 수직축 둘레(잠자리 위 선회)
-  murmur: { count: 3000, vision: 24, alignment: 1.8, bias: 1.5, cohesion: 1.2, separation: 1.5, maxForce: 0.2,
+  murmur: { count: 5000, vision: 24, alignment: 1.8, bias: 1.5, cohesion: 1.2, separation: 1.5, maxForce: 0.2,
     minSpeed: 2, maxSpeed: 4, drag: 0.005, noise: 0.5, accuracyPower: 7, scale: 0.18, spacing: 0.9,
     topoK: 7, sepRadius: 20, flatten: 0.7, blindAngle: 60,
     choreoStrength: 1.0, choreoSplit: 0, choreoSwirl: 0.6, choreoTrail: 1.5, choreoRange: 1.0, choreoVertical: 0.25 },
@@ -123,14 +123,15 @@ document.body.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(params.background);
 
-const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 2000);
-const DEFAULT_CAM = new THREE.Vector3(0, 27, 40); // 위에서 비스듬히 내려다봄
+const camera = new THREE.PerspectiveCamera(32, innerWidth / innerHeight, 0.1, 2000);
+// 위에서 비스듬히 내려다봄. 기본 시야 = 카메라가 가장 멀리 보는 거리 (기준 거리의 4배)
+const DEFAULT_CAM = new THREE.Vector3(0, 27, 40).multiplyScalar(4);
 camera.position.copy(DEFAULT_CAM);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.enablePan = false; // 오른쪽 버튼은 원본처럼 '밀어내기'에 사용
 controls.minDistance = 10;
-controls.maxDistance = DEFAULT_CAM.length() * 4; // 너무 멀어지면 공간이 지나치게 커져 개체가 희박해짐
+controls.maxDistance = DEFAULT_CAM.length(); // 기본 시야가 가장 먼 거리 (더 멀어지면 공간이 지나치게 커짐)
 
 const hemi = new THREE.HemisphereLight(0xffffff, 0x666666, 0.6);
 const key = new THREE.DirectionalLight(0xffffff, 2.2);
@@ -436,9 +437,9 @@ const hand = {
   nx: 0, ny: 0,          // 목표점 (화면 NDC, 부드럽게)
   open: 0.5,             // 손끝 퍼짐 0(주먹)~1(편 손), 부드럽게
   openText: '-',
-  follow: 1.2,           // 손을 따라가는 힘
-  pointing: 0.6,         // 손가락이 가리키는 방향을 목표점에 얼마나 더할지
-  reach: 1.35,           // 손 움직임 → 화면 범위 확대 (카메라 가장자리까지 손을 뻗지 않아도 화면 끝까지)
+  follow: 1,           // 손을 따라가는 힘
+  pointing: 1,         // 손가락이 가리키는 방향을 목표점에 얼마나 더할지
+  reach: 1,           // 손 움직임 → 화면 범위 확대 (카메라 가장자리까지 손을 뻗지 않아도 화면 끝까지)
   fistAt: 0.55,          // 손끝-손바닥 거리/손 크기(손목~가운뎃손가락 뿌리): 이 값 이하 = 주먹
   openAt: 1.15,          // 이 값 이상 = 편 손
   gatherR: 0.06,         // 주먹일 때 모이는 반경 (화면 대비)
