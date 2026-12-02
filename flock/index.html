@@ -429,6 +429,10 @@ const hand = {
   gatherR: 0.06,         // 주먹일 때 모이는 반경 (화면 대비)
   spreadR: 0.5,          // 편 손일 때 퍼지는 반경
   preview: true,
+  randomness: 1,         // 리더(손)와의 상호작용을 개체마다 얼마나 제각각으로 (0 = 모두 똑같이)
+  trail: true,           // 손이 조종하는 동안 개체 뒤에 텍스처 색 선
+  trailSeconds: 2.5,     // 선의 길이 (초)
+  trailOpacity: 0.85,
 };
 let handLM = null, handVideo = null, handStream = null, handLastT = -1;
 const handCanvas = document.createElement('canvas');
@@ -634,6 +638,21 @@ function sheetAt(i) {
   }
 }
 const blendW = Float32Array.from({ length: MAX }, () => Math.sin(Math.random() * Math.PI / 2) ** 2);
+// ---- 손(리더)과의 상호작용을 개체마다 제각각으로 ----
+//  hW: 따라가는 힘 배율 · hLag: 반응 지연(손의 과거 위치를 봄) · hDir/hRad: 손 주위의 자기 자리
+//  hF/hPh: 몰입도 주기 — 어떤 개체는 잠시 손을 놓쳤다가 다시 붙음 · hF2/hPh2: 자기 자리의 호흡
+const hW = Float32Array.from({ length: MAX }, () => Math.exp(gauss() * 0.45));
+const hLag = Float32Array.from({ length: MAX }, () => Math.random() ** 1.7);
+const hDir = new Float32Array(MAX * 3);
+for (let i = 0; i < MAX; i++) randomDir(hDir, i * 3, 1);
+const hRad = Float32Array.from({ length: MAX }, () => Math.cbrt(Math.random()));
+const hF = Float32Array.from({ length: MAX }, () => 0.15 + Math.random() * 0.5);
+const hPh = Float32Array.from({ length: MAX }, () => Math.random() * TAU);
+const hF2 = Float32Array.from({ length: MAX }, () => 0.3 + Math.random() * 0.9);
+const hPh2 = Float32Array.from({ length: MAX }, () => Math.random() * TAU);
+const HTN = 96; // 손 목표점 기록 (약 1.6초)
+const HT = new Float64Array(HTN * 3);
+let hHead = 0, hFill = 0;
 const lag = Float32Array.from({ length: MAX }, () => Math.random() ** 1.5); // 대부분 앞쪽, 일부가 꼬리
 function updateChoreo(dt) {
   const c = choreo;
@@ -739,6 +758,12 @@ function stepBoids(delta) {
   const cohMul = handOn ? THREE.MathUtils.lerp(1.6, 0.4, g) : 1;
   const sepMul = handOn ? THREE.MathUtils.lerp(0.75, 1.9, g) : 1;
   const handR = handOn ? THREE.MathUtils.lerp(hand.gatherR, hand.spreadR, g) * Math.min(dims[0], dims[1]) : 0;
+  if (handOn) {
+    hHead = (hHead + 1) % HTN; HT[hHead * 3] = mouse.x; HT[hHead * 3 + 1] = mouse.y; HT[hHead * 3 + 2] = mouse.z;
+    if (hFill === 0) for (let k = 0; k < HTN; k++) { HT[k * 3] = mouse.x; HT[k * 3 + 1] = mouse.y; HT[k * 3 + 2] = mouse.z; }
+    hFill = Math.min(HTN, hFill + 1);
+  } else hFill = 0;
+  const hRnd = hand.randomness, hMaxLag = Math.min(HTN - 1, hFill - 1);
   const cw = choreo.w * params.choreoStrength * choreo.pull, sw = choreo.swirl;
   if (params.model === 'murmur' && params.choreoSplit > 0 && cw > 0.001) buildSheet();
   const candS = new Int32Array(27), candE = new Int32Array(27);
@@ -893,11 +918,17 @@ function stepBoids(delta) {
     // ---------- 손: 목표점 주위의 반경 handR로 모이거나 퍼짐 ----------
     // 반경 밖이면 안으로 당기고, 안쪽이면 밖으로 밀어냄 → 주먹 = 손 주위 작은 덩어리, 편 손 = 넓게 퍼진 구름
     if (handOn) {
-      const tx = mouse.x - px, ty = mouse.y - py, tz = mouse.z - pz;
+      // 개체마다: 손의 조금 지난 위치(지연) + 손 주위 자기 자리(반경 handR 안) 를 향해, 제각각의 힘·몰입도로
+      const lagF = Math.round(hLag[i] * hRnd * hMaxLag), o = ((hHead - lagF + HTN) % HTN) * 3;
+      const rr = handR * THREE.MathUtils.lerp(0.55, hRad[i] * (0.65 + 0.35 * Math.sin(simT * hF2[i] + hPh2[i])), hRnd);
+      const tx = HT[o] + hDir[i3] * rr - px, ty = HT[o + 1] + hDir[i3 + 1] * rr - py, tz = HT[o + 2] + hDir[i3 + 2] * rr - pz;
       const tl = Math.hypot(tx, ty, tz) || 1;
-      const e = THREE.MathUtils.clamp((tl - handR) / Math.max(handR, 20), -1, 1);
-      steerTo(tx * Math.sign(e), ty * Math.sign(e), tz * Math.sign(e), vx, vy, vz, maxSpeed, maxForce);
-      const w = hand.follow * Math.abs(e);
+      const e = Math.min(1, tl / Math.max(handR * 0.35, 25));
+      // 몰입도: 대부분은 손을 따르지만 가끔씩 손을 놓치고 무리를 따라 흘러갔다가 돌아옴
+      const sw2 = Math.sin(simT * hF[i] + hPh[i]);
+      const eng = THREE.MathUtils.lerp(1, 0.12 + 0.88 * (sw2 > -0.35 ? 1 : 0.5 + 0.5 * Math.cos((sw2 + 0.35) * 4.8)), hRnd);
+      steerTo(tx, ty, tz, vx, vy, vz, maxSpeed, maxForce);
+      const w = hand.follow * THREE.MathUtils.lerp(1, hW[i], hRnd) * eng * e;
       accx += _st[0] * w; accy += _st[1] * w; accz += _st[2] * w;
     }
     // ---------- 군무: 리더를 향해 + 리더 주위를 돎 ----------
@@ -1010,6 +1041,7 @@ function updateInstances(dt) {
     _p.set(rx(lx, ly, lz) + SIM_C.x, ry(lx, ly, lz) + SIM_C.y, rz(lx, ly, lz) + SIM_C.z);
     _m.compose(_p, quat[i], _s);
     _m.toArray(arr, i * 16);
+    if (trail.live) trailWrite(i, _p.x, _p.y, _p.z);
 
     // 날갯짓: 상승·가속할수록 크고 빠르게, 하강할 때는 작게(활공)
     const thrust = THREE.MathUtils.clamp((ax * fx + ay * fy + az * fz) / mf, -1, 1);
@@ -1023,6 +1055,163 @@ function updateInstances(dt) {
   }
   mesh.instanceMatrix.needsUpdate = true;
   aAngle.needsUpdate = true;
+  if (trail.live) trailCommit();
+}
+
+// =====================================================================
+// 손 흔적: 손이 조종하는 동안만, 개체마다 지나온 길을 그 개체 텍스처 색의 선으로
+//  - 위치 기록은 링 버퍼 [칸][개체] (world 좌표) → 매 프레임 가장 새 칸만 GPU로 올림
+//  - 오래된 칸일수록 투명, 손이 사라지면 서서히 사라짐
+// =====================================================================
+const TR = 64; // 선 하나의 점 개수
+const trPos = new Float32Array(MAX * TR * 3);
+const trCol = new Float32Array(MAX * TR * 3).fill(1);
+const trGeo = new THREE.BufferGeometry();
+const trPosAttr = new THREE.BufferAttribute(trPos, 3).setUsage(THREE.DynamicDrawUsage);
+const trColAttr = new THREE.BufferAttribute(trCol, 3);
+trGeo.setAttribute('position', trPosAttr);
+trGeo.setAttribute('aColor', trColAttr);
+const trMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false,
+  defines: { NMAX: MAX, TR },
+  uniforms: { uHead: { value: 0 }, uFrac: { value: 0 }, uOpacity: { value: 0 } },
+  vertexShader: `
+    attribute vec3 aColor;
+    uniform float uHead, uFrac, uOpacity;
+    varying vec4 vC;
+    void main() {
+      int slot = gl_VertexID / NMAX;
+      int age = (int(uHead) - slot + TR) % TR;
+      float a = age == 0 ? 0.0 : float(age) - 1.0 + uFrac;  // 칸이 넘어갈 때도 부드럽게
+      float t = clamp(a / float(TR - 2), 0.0, 1.0);
+      vC = vec4(aColor, uOpacity * pow(1.0 - t, 1.4));
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }`,
+  fragmentShader: `
+    varying vec4 vC;
+    void main() {
+      if (vC.a < 0.004) discard;
+      gl_FragColor = vC;
+      #include <colorspace_fragment>
+    }`,
+});
+const trLines = new THREE.LineSegments(trGeo, [trMat]);
+trLines.frustumCulled = false;
+trLines.visible = false;
+scene.add(trLines);
+const trail = { live: false, head: 0, acc: 0, n: 0, reset: true, jumped: false, opacity: 0 };
+// [칸 s][개체 i] ↔ 칸 s+1 을 잇는 선분. 칸 순서대로 놓아서 '가장 새 칸 → 가장 오래된 칸' 선분만 그룹으로 건너뜀
+function trailBuildIndex(n) {
+  const idx = new Uint32Array(TR * n * 2);
+  let k = 0;
+  for (let s = 0; s < TR; s++) {
+    const a = s * MAX, b = ((s + 1) % TR) * MAX;
+    for (let i = 0; i < n; i++) { idx[k++] = a + i; idx[k++] = b + i; }
+  }
+  trGeo.setIndex(new THREE.BufferAttribute(idx, 1));
+  trail.n = n;
+}
+let _trThr2 = 1;
+function trailWrite(i, x, y, z) {
+  const h = trail.head;
+  if (trail.reset) {
+    for (let s = 0; s < TR; s++) { const o = (s * MAX + i) * 3; trPos[o] = x; trPos[o + 1] = y; trPos[o + 2] = z; }
+    return;
+  }
+  // 경계를 넘어 반대편으로 순간 이동한 개체는 선을 끊음 (화면을 가로지르는 직선 방지)
+  const po = ((((h - 1 + TR) % TR) * MAX) + i) * 3;
+  const dx = x - trPos[po], dy = y - trPos[po + 1], dz = z - trPos[po + 2];
+  if (dx * dx + dy * dy + dz * dz > _trThr2) {
+    for (let s = 0; s < TR; s++) { const o = (s * MAX + i) * 3; trPos[o] = x; trPos[o + 1] = y; trPos[o + 2] = z; }
+    trail.jumped = true;
+    return;
+  }
+  const o = (h * MAX + i) * 3;
+  trPos[o] = x; trPos[o + 1] = y; trPos[o + 2] = z;
+}
+// 매 프레임: 손이 있으면 나타나고, 없으면 사라짐. 칸 이동 간격 = 길이(초) / 칸 수
+function trailUpdate(dt) {
+  const want = hand.trail && handIsActive() ? 1 : 0;
+  trail.opacity += (want - trail.opacity) * Math.min(1, dt * (want ? 2.5 : 0.9));
+  if (!trail.live) {
+    if (!want) { trLines.visible = false; return; }
+    trail.live = true; trail.reset = true; trail.acc = 0;
+  } else if (!want && trail.opacity < 0.003) {
+    trail.live = false; trLines.visible = false; trail.opacity = 0; return;
+  }
+  if (trail.n !== params.count) trailBuildIndex(params.count);
+  const interval = Math.max(hand.trailSeconds, 0.2) / (TR - 1);
+  trail.acc += dt;
+  if (trail.acc >= interval && !trail.reset) {
+    trail.acc %= interval;
+    const prev = trail.head;
+    trail.head = (trail.head + 1) % TR;
+    // 새 칸은 직전 위치에서 시작 (이번 프레임에 덮어씀)
+    trPos.copyWithin(trail.head * MAX * 3, prev * MAX * 3, (prev * MAX + params.count) * 3);
+  }
+  _trThr2 = (worldPerPx() * 120) ** 2;
+  trMat.uniforms.uHead.value = trail.head;
+  trMat.uniforms.uFrac.value = Math.min(1, trail.acc / interval);
+  trMat.uniforms.uOpacity.value = trail.opacity * hand.trailOpacity;
+  trLines.visible = true;
+}
+function trailCommit() {
+  const n = trail.n, h = trail.head;
+  trPosAttr.clearUpdateRanges();
+  if (!trail.reset && !trail.jumped) trPosAttr.addUpdateRange(h * MAX * 3, n * 3); // 가장 새 칸만
+  trPosAttr.needsUpdate = true;
+  trail.reset = false; trail.jumped = false;
+  // 가장 새 칸 → 가장 오래된 칸 선분(칸 h의 묶음)만 빼고 그림
+  trGeo.clearGroups();
+  if (h > 0) trGeo.addGroup(0, h * n * 2, 0);
+  if (h < TR - 1) trGeo.addGroup((h + 1) * n * 2, (TR - 1 - h) * n * 2, 0);
+}
+// 텍스처 색 → 선 색: 이미지의 주요 색(색상 칸 12개 + 무채색 1칸)을 최대 3개 뽑아 팔레트로.
+// 개체마다 팔레트 중 하나 (면적 비율대로) → 두 색 이미지면 두 색 선이 섞여 나옴
+const PAL = 3;
+const layerPal = new Float32Array(TYPE_LETTERS.length * PAL * 4); // r,g,b(linear), 누적 확률
+for (let l = 0; l < TYPE_LETTERS.length; l++) { layerPal.set([1, 1, 1, 1], l * PAL * 4); }
+const layerRGB = layerPal; // 디버그용
+const uTrail = Float32Array.from({ length: MAX }, () => Math.random());
+const _col = new THREE.Color();
+function layerColor(layer, px) {
+  const B = 13, acc = new Float64Array(B * 4);
+  for (let k = 0; k < px.length; k += 4 * 29) {
+    const R = px[k], G = px[k + 1], Bl = px[k + 2];
+    if (R > 250 && G > 250 && Bl > 250) continue; // 여백(종이 흰색)
+    _col.setRGB(R / 255, G / 255, Bl / 255, THREE.SRGBColorSpace);
+    const hsl = _col.getHSL({}, THREE.SRGBColorSpace);
+    const mx = Math.max(R, G, Bl), sat = mx ? (mx - Math.min(R, G, Bl)) / mx : 0;
+    const bin = sat < 0.18 ? 12 : Math.floor(hsl.h * 12) % 12;
+    const w = bin === 12 ? 0.35 : 0.3 + sat;
+    acc[bin * 4] += R * w; acc[bin * 4 + 1] += G * w; acc[bin * 4 + 2] += Bl * w; acc[bin * 4 + 3] += w;
+  }
+  const order = [...Array(B).keys()].sort((a, b) => acc[b * 4 + 3] - acc[a * 4 + 3]);
+  const top = acc[order[0] * 4 + 3];
+  const o = layer * PAL * 4;
+  if (!top) { for (let k = 0; k < PAL; k++) layerPal.set([1, 1, 1, 1], o + k * 4); return; }
+  const pick = order.slice(0, PAL).filter((b) => acc[b * 4 + 3] >= top * 0.12);
+  const tot = pick.reduce((sum, b) => sum + acc[b * 4 + 3], 0);
+  let cum = 0;
+  for (let k = 0; k < PAL; k++) {
+    const b = pick[Math.min(k, pick.length - 1)], w = acc[b * 4 + 3];
+    if (k < pick.length) cum += w / tot;
+    _col.setRGB(acc[b * 4] / w / 255, acc[b * 4 + 1] / w / 255, acc[b * 4 + 2] / w / 255, THREE.SRGBColorSpace);
+    layerPal.set([_col.r, _col.g, _col.b, k < pick.length - 1 ? cum : 1], o + k * 4);
+  }
+}
+function trailFillColors() {
+  for (let i = 0; i < MAX; i++) {
+    const t = Math.round(aType.array[i]);
+    let cr = 1, cg = 1, cb = 1;
+    if (t >= 0) {
+      let k = 0, o = t * PAL * 4;
+      while (k < PAL - 1 && uTrail[i] > layerPal[o + k * 4 + 3]) k++;
+      o += k * 4; cr = layerPal[o]; cg = layerPal[o + 1]; cb = layerPal[o + 2];
+    }
+    for (let s = 0; s < TR; s++) { const o = (s * MAX + i) * 3; trCol[o] = cr; trCol[o + 1] = cg; trCol[o + 2] = cb; }
+  }
+  trColAttr.needsUpdate = true;
 }
 
 // =====================================================================
@@ -1063,6 +1252,7 @@ function writeLayer(layer, img) {
   }
   const px = lctx.getImageData(0, 0, LAYER_W, LAYER_H).data;
   layerData.set(px, layer * LAYER_W * LAYER_H * 4);
+  layerColor(layer, px);
   texArray.needsUpdate = true;
 }
 function reassignTypes() {
@@ -1071,6 +1261,7 @@ function reassignTypes() {
     aType.array[i] = loaded.length ? loaded[Math.floor(uType[i] * loaded.length)] : -1;
   }
   aType.needsUpdate = true;
+  trailFillColors();
   typeControllers.forEach((c) => c.updateDisplay());
 }
 async function setTypeImage(index, file) {
@@ -1273,6 +1464,10 @@ fH.add(hand, 'gatherR', 0.01, 0.4, 0.01).name('주먹: 모이는 반경');
 fH.add(hand, 'spreadR', 0.1, 1, 0.01).name('편 손: 퍼지는 반경');
 fH.add(hand, 'fistAt', 0.3, 1.5, 0.01).name('주먹 기준값');
 fH.add(hand, 'openAt', 1, 3, 0.01).name('편 손 기준값');
+fH.add(hand, 'randomness', 0, 1, 0.01).name('리더와의 상호작용 무작위');
+fH.add(hand, 'trail').name('손 흔적 선 (텍스처 색)');
+fH.add(hand, 'trailSeconds', 0.5, 6, 0.1).name('흔적 길이 (초)');
+fH.add(hand, 'trailOpacity', 0, 1, 0.01).name('흔적 진하기');
 fH.add(hand, 'preview').name('카메라 미리보기').onChange((v) => { handCanvas.style.display = v && hand.enabled ? 'block' : 'none'; });
 if (hand.enabled) startHand(); // 기본: 시작하자마자 카메라 손 인식
 
@@ -1313,12 +1508,13 @@ function frame(dt) {
   updateMouse();
   updateChoreo(dt);
   stepBoids(Math.min(dt * 60, 2)); // 원본 ticker delta (60fps = 1, 최대 2)
+  trailUpdate(dt);
   const t1 = PROF ? performance.now() : 0;
   updateInstances(dt);
   if (PROF) { prof.sim += t1 - t0; prof.inst += performance.now() - t1; prof.n++; }
 }
 if (location.search.includes('debug')) window.__flock = {
-  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, applyHandLandmarks,
+  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, applyHandLandmarks, trail, trLines, layerRGB,
   // 검증용: 고정 dt로 n프레임 진행
   step(n, dt = 1 / 60) { for (let k = 0; k < n; k++) frame(dt); },
 };
