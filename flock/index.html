@@ -50,7 +50,8 @@ const params = {
   model: 'murmur',     // 'murmur' = 머머레이션(찌르레기 관측 기반), 'bodies' = 기존 bodies 모델
   topoK: 7,            // 머머레이션: 가장 가까운 k마리에만 반응 (찌르레기 관측값 6~7)
   sepRadius: 9,        // 머머레이션: 분리가 작동하는 거리(px) — 짧고 약해야 밀도 차이가 생김
-  flatten: 0.6,        // 머머레이션: 위아래 움직임 억제 → 얇은 판 모양 (접힌 곳이 진하게 보임)
+  flatten: 0.6,
+  blindAngle: 60,      // 머머레이션: 뒤쪽 사각 (도). 찌르레기 시야 약 300°        // 머머레이션: 위아래 움직임 억제 → 얇은 판 모양 (접힌 곳이 진하게 보임)
   // 군집 (원본 opt.js 기본값)
   count: 200,
   vision: 60,          // 주변 개체 인식 반경
@@ -75,6 +76,7 @@ const params = {
   choreoSpeed: 1.0,    // 리더가 화면을 휘젓는 속도
   choreoRange: 1.0,    // 리더가 돌아다니는 범위 (1 = 화면 끝까지, 가끔 화면 밖으로)
   choreoTrail: 2.5,
+  choreoVertical: 1,   // 리더의 위아래 이동 비율 (1 = 화면 전체, 작을수록 지면과 나란히)
   choreoSplit: 0,      // 두 번째 리더가 떨어지는 정도 (0 = 리더 하나). 크면 무리가 면으로 펼쳐져 접히고 갈라짐     // 무리가 리더의 지나온 길을 따라 길게 늘어지는 정도 (0 = 한 덩어리)
   choreoSwirl: 0.6,    // 리더 주위를 도는 소용돌이 (방향은 천천히 바뀜)
   choreoBreath: 14,    // 모였다 흩어지는 호흡 주기(초)
@@ -93,12 +95,15 @@ const params = {
 // 모델별 기본값. 머머레이션: 개체 수를 늘리고 스프레드를 작게, 분리는 짧게, 속도 폭은 1:2
 const PRESETS = {
   bodies: { count: 200, vision: 60, alignment: 1.8, bias: 1.5, cohesion: 1.0, separation: 1.5, maxForce: 0.2,
-    minSpeed: 1, maxSpeed: 4, drag: 0.005, noise: 0.5, accuracyPower: 7, scale: 0.55, spacing: 2.0, choreoStrength: 1.0, choreoSplit: 0, choreoSwirl: 0.6, choreoTrail: 2.5, choreoRange: 1.0 },
-  // 찌르레기 원리(개수 기반 이웃, 짧은 분리, 납작함, 속도 폭 1:2)를 기존 bodies 조향·책 스프레드 움직임에 적용
-  murmur: { count: 600, vision: 40, alignment: 1.8, bias: 1.5, cohesion: 1.0, separation: 1.5, maxForce: 0.2,
+    minSpeed: 1, maxSpeed: 4, drag: 0.005, noise: 0.5, accuracyPower: 7, scale: 0.55, spacing: 2.0, choreoStrength: 1.0, choreoSplit: 0, choreoSwirl: 0.6, choreoTrail: 2.5, choreoRange: 1.0, choreoVertical: 1 },
+  // 찌르레기 원리를 기존 bodies(Reynolds 조향 + 노이즈) 모델에 적용. 값은 Ballerini 외(2008) 실측에 맞춰 조정:
+  //  - 이웃 7마리(위상적), 최소 간격 ≈ 날개폭, 최근접 거리 ≈ 1.7~3.7 날개폭
+  //  - 무리는 판이 아니라 두께:폭:길이 ≈ 1:2.8:5.6 (여기서는 약 1:2.2:3.9), 면은 지면과 나란히, 선회 시 기울어짐
+  //  - 리더도 대부분 수평으로 이동, 소용돌이는 수직축 둘레(잠자리 위 선회)
+  murmur: { count: 600, vision: 40, alignment: 1.8, bias: 1.5, cohesion: 1.2, separation: 1.5, maxForce: 0.2,
     minSpeed: 2, maxSpeed: 4, drag: 0.005, noise: 0.5, accuracyPower: 7, scale: 0.32, spacing: 1.6,
-    topoK: 8, sepRadius: 14, flatten: 1.0,
-    choreoStrength: 1.0, choreoSplit: 0, choreoSwirl: 0.6, choreoTrail: 2.5, choreoRange: 1.0 },
+    topoK: 7, sepRadius: 20, flatten: 0.7, blindAngle: 60,
+    choreoStrength: 1.0, choreoSplit: 0, choreoSwirl: 0.6, choreoTrail: 1.5, choreoRange: 1.0, choreoVertical: 0.25 },
 };
 Object.assign(params, PRESETS[params.model]);
 
@@ -424,6 +429,18 @@ function wave(p) {
 // setMag(maxSpeed) − vel, 크기를 maxForce로 제한 (V2D.setMag / V2D.max와 동일)
 const _st = [0, 0, 0];
 const kD = new Float64Array(16), kJ = new Int32Array(16);
+// 개체의 '기울어진 위쪽': 하늘의 위(up)를 진행 방향 축으로 bank만큼 돌린 것.
+// 찌르레기 무리는 평소엔 지면과 나란히 날다가, 선회할 때 무리의 면이 선회 방향으로 기운다 (Ballerini 외 2008)
+const _bn = [0, 1, 0];
+function bankedUp(i, vx, vy, vz, ux, uy, uz) {
+  const sp = Math.hypot(vx, vy, vz) || 1, fx = vx / sp, fy = vy / sp, fz = vz / sp;
+  let rx = fy * uz - fz * uy, ry = fz * ux - fx * uz, rz = fx * uy - fy * ux; // 오른쪽 = 진행 × 위
+  const rl = Math.hypot(rx, ry, rz);
+  if (rl < 1e-4) { _bn[0] = ux; _bn[1] = uy; _bn[2] = uz; return; }
+  rx /= rl; ry /= rl; rz /= rl;
+  const c = Math.cos(bank[i]), sn = Math.sin(bank[i]);
+  _bn[0] = ux * c + rx * sn; _bn[1] = uy * c + ry * sn; _bn[2] = uz * c + rz * sn;
+}
 const _upS = new THREE.Vector3();
 function steerTo(x, y, z, vx, vy, vz, ms, mf) {
   const l2 = x * x + y * y + z * z;
@@ -448,8 +465,17 @@ function leaderAt(t) {
   _lp[0] = dims[0] * (0.5 + r * noise1(t, 0) * 1.1);
   _lp[1] = dims[1] * (0.5 + r * noise1(t * 1.17, 3) * 1.1);
   _lp[2] = dims[2] * (0.5 + 0.4 * noise1(t * 0.83, 6));
+  // 수직 이동 줄이기: 실제 찌르레기 무리는 대부분 지면과 나란히 난다 (진행방향·중력 |V·G| ≈ 0.13)
+  const vk = params.choreoVertical;
+  if (vk < 1) {
+    const dx = _lp[0] - dims[0] / 2, dy = _lp[1] - dims[1] / 2, dz = _lp[2] - dims[2] / 2;
+    const u = (dx * _upC.x + dy * _upC.y + dz * _upC.z) * (1 - vk);
+    _lp[0] -= _upC.x * u; _lp[1] -= _upC.y * u; _lp[2] -= _upC.z * u;
+    _lp[2] = Math.min(dims[2] * 0.9, Math.max(dims[2] * 0.1, _lp[2]));
+  }
   return _lp;
 }
+const _upC = new THREE.Vector3(0, 1, 0);
 // 두 번째 리더: 첫 리더 주변을 독립된 노이즈로 떠돎. 두 리더 사이에 무리가 '면'으로 펼쳐지고,
 // 리더들이 가까워지고 멀어지고 엇갈리면서 면이 늘어나고 접히고 갈라진다 (찌르레기 무리의 판 모양)
 const _lb = [0, 0, 0];
@@ -496,6 +522,7 @@ const blendW = Float32Array.from({ length: MAX }, () => Math.sin(Math.random() *
 const lag = Float32Array.from({ length: MAX }, () => Math.random() ** 1.5); // 대부분 앞쪽, 일부가 꼬리
 function updateChoreo(dt) {
   const c = choreo;
+  _upC.set(0, 1, 0).applyQuaternion(SIM_Q_INV);
   c.t += dt * params.choreoSpeed;
   leaderAt(c.t); c.x = _lp[0]; c.y = _lp[1]; c.z = _lp[2];
   // 호흡: 천천히 모였다(1) 느슨해졌다(0.4)를 반복
@@ -544,10 +571,11 @@ function stepBoids(delta) {
         }
       }
     }
-    // 머머레이션: 위아래 속도 감쇠 (찌르레기 무리는 두께:폭:길이 ≈ 1:3:6 정도로 납작함)
+    // 머머레이션: 기울어진 위쪽 방향 속도를 조금씩 감쇠 → 무리가 완전한 판이 아니라 두께:폭:길이 ≈ 1:2.8:5.6
     if (flatU > 0) {
-      const vu = (vx * upX + vy * upY + vz * upZ) * flatU;
-      vx -= upX * vu; vy -= upY * vu; vz -= upZ * vu;
+      bankedUp(i, vx, vy, vz, upX, upY, upZ);
+      const vu = (vx * _bn[0] + vy * _bn[1] + vz * _bn[2]) * flatU;
+      vx -= _bn[0] * vu; vy -= _bn[1] * vu; vz -= _bn[2] * vu;
     }
     // 최소 속도
     if (minSpeed > 0.001) {
@@ -590,6 +618,8 @@ function stepBoids(delta) {
   const candS = new Int32Array(27), candE = new Int32Array(27);
   const murmur = params.model === 'murmur';
   const K = Math.max(1, Math.min(16, params.topoK | 0)), sepR = params.sepRadius;
+  // 뒤쪽 사각의 반각 cos² (60° 사각 → 반각 30° → 0.75)
+  const blindC = params.blindAngle > 0 ? Math.cos(THREE.MathUtils.degToRad(params.blindAngle / 2)) ** 2 : 0;
   // 실제 하늘의 '위' 방향을 시뮬레이션 축으로 (공간은 카메라에 맞춰 돌아가 있으므로)
   _upS.set(0, 1, 0).applyQuaternion(SIM_Q_INV);
   const ux = _upS.x, uy = _upS.y, uz = _upS.z, flat = murmur ? params.flatten : 0;
@@ -600,6 +630,7 @@ function stepBoids(delta) {
     const px = P[i3], py = P[i3 + 1], pz = P[i3 + 2];
     const vx = V[i3], vy = V[i3 + 1], vz = V[i3 + 2];
     let accx = 0, accy = 0, accz = 0;
+    const v2 = vx * vx + vy * vy + vz * vz;
 
     if (murmur && s > 0) {
       // ---------- 머머레이션: 위상적(topological) 이웃 — 거리와 상관없이 가장 가까운 K마리 ----------
@@ -618,6 +649,8 @@ function stepBoids(delta) {
               const ox = P[j3] - px, oy = P[j3 + 1] - py, oz = P[j3 + 2] - pz;
               const d2 = ox * ox + oy * oy + oz * oz;
               if (nk === K && d2 >= kD[K - 1]) continue;
+              // 사각(blind angle): 바로 뒤쪽 원뿔 안의 개체는 보지 못함 → 이웃이 옆쪽에 더 많아지는 비등방성
+              if (blindC > 0) { const dt = ox * vx + oy * vy + oz * vz; if (dt < 0 && dt * dt > blindC * d2 * v2) continue; }
               // 삽입 정렬로 가장 가까운 K개 유지
               let t = nk < K ? nk++ : K - 1;
               while (t > 0 && kD[t - 1] > d2) { kD[t] = kD[t - 1]; kJ[t] = kJ[t - 1]; t--; }
@@ -645,15 +678,19 @@ function stepBoids(delta) {
         accx += _st[0] * alignment; accy += _st[1] * alignment; accz += _st[2] * alignment;
         const cdx = csx / nk - px, cdy = csy / nk - py, cdz = csz / nk - pz;
         steerTo(cdx, cdy, cdz, vx, vy, vz, maxSpeed, maxForce);
-        accx += _st[0] * cohesion; accy += _st[1] * cohesion; accz += _st[2] * cohesion;
+        // 응집 세기를 이웃 중심까지의 거리에 비례(최대 1): 안쪽 개체는 이웃이 사방에 있어 약하게,
+        // 테두리 개체는 이웃이 한쪽에만 있어 강하게 → 실제 찌르레기처럼 테두리가 더 빽빽해짐
+        const cw2 = cohesion * Math.min(1, Math.hypot(cdx, cdy, cdz) / (2 * sepR));
+        accx += _st[0] * cw2; accy += _st[1] * cw2; accz += _st[2] * cw2;
         if (ns > 0) {
           steerTo(spx, spy, spz, vx, vy, vz, maxSpeed, maxForce);
           accx += _st[0] * separation; accy += _st[1] * separation; accz += _st[2] * separation;
         }
         // 납작함: 위아래로는 이웃 높이에 더 강하게 맞춤 → 무리가 얇은 판이 됨
         if (flat > 0) {
-          const h = (cdx * ux + cdy * uy + cdz * uz) * 0.06 * flat;
-          accx += ux * h; accy += uy * h; accz += uz * h;
+          bankedUp(i, vx, vy, vz, ux, uy, uz);
+          const h = (cdx * _bn[0] + cdy * _bn[1] + cdz * _bn[2]) * 0.06 * flat;
+          accx += _bn[0] * h; accy += _bn[1] * h; accz += _bn[2] * h;
         }
       }
     } else if (s > 0) {
@@ -750,11 +787,13 @@ function stepBoids(delta) {
       }
       const tx = lx - px, ty = ly - py, tz = lz - pz;
       const tl = Math.hypot(tx, ty, tz) || 1;
-      // 화면 평면(시뮬레이션 z축) 둘레의 접선 방향
-      const ux = -ty / tl, uy = tx / tl;
+      // 소용돌이 축: 기존 = 화면 축(시뮬레이션 z), 머머레이션 = 하늘의 위 (잠자리 위를 수평으로 선회)
+      const ax = murmur ? _upC.x : 0, ay = murmur ? _upC.y : 0, az = murmur ? _upC.z : 1;
+      let gx = ay * tz - az * ty, gy = az * tx - ax * tz, gz = ax * ty - ay * tx;
+      const gl = Math.hypot(gx, gy, gz) || 1; gx /= gl; gy /= gl; gz /= gl;
       // 멀리 있을수록 곧장 모이고, 가까우면 주위를 돈다
       const near = Math.min(1, tl / (Math.min(dims[0], dims[1]) * 0.18));
-      const dx = (tx / tl) * near + ux * sw, dy = (ty / tl) * near + uy * sw, dz = (tz / tl) * near;
+      const dx = (tx / tl) * near + gx * sw, dy = (ty / tl) * near + gy * sw, dz = (tz / tl) * near + gz * sw;
       steerTo(dx, dy, dz, vx, vy, vz, maxSpeed, maxForce);
       accx += _st[0] * cw; accy += _st[1] * cw; accz += _st[2] * cw;
     }
@@ -979,7 +1018,8 @@ function applyPreset(m) {
 fF.add(params, 'model', { '머머레이션 (찌르레기)': 'murmur', '기존 bodies 모델': 'bodies' }).name('모델').onChange(applyPreset);
 fF.add(params, 'topoK', 1, 16, 1).name('[머머] 반응하는 이웃 수 k');
 fF.add(params, 'sepRadius', 1, 40, 0.5).name('[머머] 분리 거리 (px)');
-fF.add(params, 'flatten', 0, 2, 0.01).name('[머머] 납작함 (판 모양)');
+fF.add(params, 'flatten', 0, 2, 0.01).name('[머머] 납작함 (0=둥근 덩어리)');
+fF.add(params, 'blindAngle', 0, 180, 1).name('[머머] 뒤쪽 사각 (°)');
 fF.add(params, 'count', 1, MAX, 1).name('개체 수').onChange((v) => {
   for (let i = mesh.count; i < v; i++) resetBoid(i); // 새로 생긴 개체는 원본처럼 임의 위치에서 시작
   mesh.count = v;
@@ -1007,6 +1047,7 @@ fC.add(params, 'choreoStrength', 0, 3, 0.01).name('모이는 힘');
 fC.add(params, 'choreoSpeed', 0, 4, 0.01).name('리더 속도');
 fC.add(params, 'choreoRange', 0, 1, 0.01).name('움직임 범위');
 fC.add(params, 'choreoTrail', 0, 15, 0.1).name('꼬리 길이 (늘어짐)');
+fC.add(params, 'choreoVertical', 0, 1, 0.01).name('위아래 이동 (0=수평 비행)');
 fC.add(params, 'choreoSplit', 0, 2, 0.01).name('펼침·갈라짐 (리더 2)');
 fC.add(params, 'choreoSwirl', 0, 2, 0.01).name('소용돌이');
 fC.add(params, 'choreoBreath', 0, 60, 1).name('모임·흩어짐 주기 (초, 0=끔)');
