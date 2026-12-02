@@ -63,7 +63,7 @@ const params = {
   drag: 0.005,
   noise: 0.5,
   accuracyPower: 7,    // 이웃 표본 수 = 2^p (10 = 전부)
-  bounce: false,       // 경계: false = 반대편으로 이어짐(원본 기본), true = 튕김
+  bounce: true,        // 경계: true = 튕김 (기본), false = 반대편으로 이어짐
   space: 1.0,          // 활동 공간 크기 (1 = 카메라 화면 전체)
   spacing: 2.0,        // 개체 간격: 시뮬레이션 1px을 3D에서 얼마나 길게 그릴지 (클수록 서로 멀리 보임)
   // 군무 (마우스가 조종하지 않을 때): 노이즈로 움직이는 보이지 않는 리더를 따라 무리 지어 춤춘다
@@ -97,7 +97,7 @@ const PRESETS = {
   //  - 이웃 7마리(위상적), 최소 간격 ≈ 날개폭, 최근접 거리 ≈ 1.7~3.7 날개폭
   //  - 무리는 판이 아니라 두께:폭:길이 ≈ 1:2.8:5.6 (여기서는 약 1:2.2:3.9), 면은 지면과 나란히, 선회 시 기울어짐
   //  - 리더도 대부분 수평으로 이동, 소용돌이는 수직축 둘레(잠자리 위 선회)
-  murmur: { count: 5000, vision: 24, alignment: 1.8, bias: 1.5, cohesion: 1.2, separation: 1.5, maxForce: 0.2,
+  murmur: { count: 6000, vision: 24, alignment: 1.8, bias: 1.5, cohesion: 1.2, separation: 1.5, maxForce: 0.2,
     minSpeed: 2, maxSpeed: 4, drag: 0.005, noise: 0.5, accuracyPower: 7, scale: 0.18, spacing: 0.9,
     topoK: 7, sepRadius: 20, flatten: 0.7, blindAngle: 60,
     choreoStrength: 1.0, choreoSplit: 0, choreoSwirl: 0.6, choreoTrail: 1.5, choreoRange: 1.0, choreoVertical: 0.25 },
@@ -448,15 +448,15 @@ const hand = {
   trail: true,           // 손이 조종하는 동안 개체 뒤에 텍스처 색 선
   trailSeconds: 2.5,     // 선의 길이 (초)
   trailOpacity: 0.85,
-  trailWidthMin: 0.4,    // 흔적 굵기: 날개를 다 접었을 때 (px)
-  trailWidthMax: 3.2,    // 날개를 활짝 폈을 때 (px)
+  trailWidthMin: 0.1,    // 흔적 굵기 (고정): 날개를 다 접었을 때 (px)
+  trailWidthMax: 1,      // 날개를 활짝 폈을 때 (px)
   trailErase: true,      // 이미 지나간 경로를 (다른 새가, 또는 자기가 다시) 지나가면 그 아래의 옛 흔적을 지움
   eraseDelay: 0.25,      // 다른 새가 지나간 뒤 몇 초 차이부터 지울지 (바로 뒤따르는 새의 흔적까지 다 지우지 않게)
   links: true,           // 리더(손)와 개체들을 잇는 직선 그물
   linkOpacity: 0.9,
-  linkWidth: 1.6,        // 연결선 굵기 (px)
+  linkWidth: 1,          // 연결선 굵기 (px)
   leaderColor: '#2bff6e',// 연결선·리더 원 색 (네온 그린 하나로 통일)
-  ringRadius: 14,        // 리더 원 반지름 (px)
+  ringRadius: 9,         // 리더 원 반지름 (px, 고정)
   ring: true,            // 리더 바깥 테두리 원
 };
 // 손마다 상태 (최대 2개). 0번 = 왼손, 1번 = 오른손 (미디어파이프의 좌우 판별, 겹치면 가까운 쪽)
@@ -1912,15 +1912,12 @@ fH.add(hand, 'randomness', 0, 1, 0.01).name('리더와의 상호작용 무작위
 fH.add(hand, 'trail').name('손 흔적 선 (텍스처 색)');
 fH.add(hand, 'trailSeconds', 0.5, 6, 0.1).name('흔적 길이 (초)');
 fH.add(hand, 'trailOpacity', 0, 1, 0.01).name('흔적 진하기');
-fH.add(hand, 'trailWidthMin', 0.1, 6, 0.1).name('흔적 굵기: 접힘 (px)');
-fH.add(hand, 'trailWidthMax', 0.1, 10, 0.1).name('흔적 굵기: 펼침 (px)');
 fH.add(hand, 'trailErase').name('다시 지나간 경로 지우기');
 fH.add(hand, 'eraseDelay', 0, 2, 0.05).name('지우기 시차 (초)');
 fH.add(hand, 'links').name('리더 연결선');
 fH.add(hand, 'linkOpacity', 0, 1, 0.01).name('연결선 진하기');
 fH.add(hand, 'linkWidth', 0.5, 6, 0.1).name('연결선 굵기 (px)');
 fH.add(hand, 'ring').name('리더 테두리 원');
-fH.add(hand, 'ringRadius', 4, 60, 1).name('리더 원 반지름 (px)');
 fH.addColor(hand, 'leaderColor').name('연결선·리더 색');
 fH.add(hand, 'preview').name('카메라 미리보기').onChange((v) => { handCanvas.style.display = v && hand.enabled ? 'block' : 'none'; });
 if (hand.enabled) startHand(); // 기본: 시작하자마자 카메라 손 인식
