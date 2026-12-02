@@ -433,6 +433,9 @@ const hand = {
   trail: true,           // 손이 조종하는 동안 개체 뒤에 텍스처 색 선
   trailSeconds: 2.5,     // 선의 길이 (초)
   trailOpacity: 0.85,
+  links: true,           // 리더(손)와 개체들을 잇는 직선 그물
+  linkOpacity: 0.9,
+  linkWidth: 1.6,        // 연결선 굵기 (px)
 };
 let handLM = null, handVideo = null, handStream = null, handLastT = -1;
 const handCanvas = document.createElement('canvas');
@@ -1166,6 +1169,152 @@ function trailCommit() {
   if (h > 0) trGeo.addGroup(0, h * n * 2, 0);
   if (h < TR - 1) trGeo.addGroup((h + 1) * n * 2, (TR - 1 - h) * n * 2, 0);
 }
+// =====================================================================
+// 리더 연결선: 손이 조종하는 동안 리더(손 목표점)와 개체들, 개체끼리를 잇는 직선 그물
+//  - 무리 4개: 0번 중심 = 리더, 1–3번 중심 = 리더 근처 개체(부리더). 중심 → 구성원, 구성원 → 다음 구성원
+//  - 연결은 몇 초마다 바뀌며 서서히 나타났다 사라짐, 너무 멀어지면 끊어짐
+// =====================================================================
+const LKC = 4, LKP = 12, LKN = LKC * LKP, LKS = LKN * 2;
+const lkBoid = new Int32Array(LKN).fill(-1), lkLife = new Float32Array(LKN), lkDur = new Float32Array(LKN).fill(1);
+const lkHub = new Int32Array(LKC).fill(-1), lkHubLife = new Float32Array(LKC), lkHubDur = new Float32Array(LKC).fill(1);
+// 선분 하나 = 화면 공간에서 폭을 가진 사각형 (WebGL 선은 1px 고정이라)
+const lkA = new Float32Array(LKS * 4 * 3), lkB = new Float32Array(LKS * 4 * 3);
+const lkCA = new Float32Array(LKS * 4 * 4), lkCB = new Float32Array(LKS * 4 * 4);
+const lkT = new Float32Array(LKS * 4 * 2);
+const lkIdx = new Uint16Array(LKS * 6);
+for (let q = 0; q < LKS; q++) {
+  lkT.set([0, -1, 0, 1, 1, -1, 1, 1], q * 8);
+  const b = q * 4; lkIdx.set([b, b + 1, b + 2, b + 2, b + 1, b + 3], q * 6);
+}
+const lkGeo = new THREE.BufferGeometry();
+const lkAttr = (arr, n) => new THREE.BufferAttribute(arr, n).setUsage(THREE.DynamicDrawUsage);
+const lkAttrs = { position: lkAttr(lkA, 3), aB: lkAttr(lkB, 3), aCA: lkAttr(lkCA, 4), aCB: lkAttr(lkCB, 4) };
+for (const k in lkAttrs) lkGeo.setAttribute(k, lkAttrs[k]);
+lkGeo.setAttribute('aT', new THREE.BufferAttribute(lkT, 2));
+lkGeo.setIndex(new THREE.BufferAttribute(lkIdx, 1));
+const lkMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  uniforms: { uRes: { value: new THREE.Vector2(1, 1) }, uW: { value: 2 } },
+  vertexShader: `attribute vec3 aB; attribute vec2 aT; attribute vec4 aCA, aCB;
+    uniform vec2 uRes; uniform float uW; varying vec4 vC;
+    void main() {
+      vec4 pa = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      vec4 pb = projectionMatrix * modelViewMatrix * vec4(aB, 1.0);
+      vec4 p = aT.x < 0.5 ? pa : pb;
+      vec2 sa = pa.xy / max(pa.w, 1e-4) * uRes, sb = pb.xy / max(pb.w, 1e-4) * uRes;
+      vec2 d = sb - sa; d = length(d) > 1e-5 ? normalize(d) : vec2(1.0, 0.0);
+      p.xy += vec2(-d.y, d.x) * aT.y * uW / uRes * p.w;
+      vC = aT.x < 0.5 ? aCA : aCB;
+      gl_Position = p;
+    }`,
+  fragmentShader: `varying vec4 vC;
+    void main() { if (vC.a < 0.004) discard; gl_FragColor = vC;
+      #include <colorspace_fragment>
+    }`,
+});
+const lkLines = new THREE.Mesh(lkGeo, lkMat);
+lkLines.frustumCulled = false; lkLines.visible = false; lkLines.renderOrder = 2;
+scene.add(lkLines);
+const links = { op: 0, live: false };
+const _lw = [0, 0, 0];
+// 개체 i의 world 위치 (방금 계산한 인스턴스 행렬에서)
+const boidW = (i, out, o) => { const a = mesh.instanceMatrix.array, k = i * 16; out[o] = a[k + 12]; out[o + 1] = a[k + 13]; out[o + 2] = a[k + 14]; };
+function simToWorld(x, y, z, out) {
+  const M = SIM_M, wpp = worldPerPx();
+  const lx = (x - dims[0] / 2) * wpp, ly = (y - dims[1] / 2) * wpp, lz = (z - dims[2] / 2) * wpp;
+  out[0] = M[0] * lx + M[3] * ly + M[6] * lz + SIM_C.x;
+  out[1] = M[1] * lx + M[4] * ly + M[7] * lz + SIM_C.y;
+  out[2] = M[2] * lx + M[5] * ly + M[8] * lz + SIM_C.z;
+}
+const _hubP = new Float32Array(LKC * 3), _bp = new Float32Array(3);
+// 무작위 표본 중 기준점에 가장 가까운 개체 (가까운 새일수록 리더와 엮이기 쉽게)
+// 무작위 표본 중 기준점에서 원하는 거리(targetD)에 가장 가까운 개체 → 짧은 선·긴 선이 섞인 그물
+function lkPick(px, py, pz, tries, exclude, targetD) {
+  let best = -1, bd = Infinity;
+  const n = params.count;
+  for (let t = 0; t < tries; t++) {
+    const i = (Math.random() * n) | 0;
+    if (i === exclude) continue;
+    boidW(i, _bp, 0);
+    const d = Math.abs(Math.hypot(_bp[0] - px, _bp[1] - py, _bp[2] - pz) - targetD);
+    if (d < bd) { bd = d; best = i; }
+  }
+  return best < 0 ? 0 : best;
+}
+const lkEnv = (life, dur) => { const u = Math.min(1, Math.max(0, life / dur)); return Math.sin(Math.PI * u) ** 0.6; };
+function updateLinks(dt) {
+  const want = hand.links && handIsActive() ? 1 : 0;
+  links.op += (want - links.op) * Math.min(1, dt * (want ? 2.5 : 0.9));
+  if (!links.live) {
+    if (!want) { lkLines.visible = false; return; }
+    links.live = true;
+    lkBoid.fill(-1); lkHub.fill(-1);
+  } else if (!want && links.op < 0.003) { links.live = false; lkLines.visible = false; links.op = 0; return; }
+  const n = params.count;
+  simToWorld(mouse.x, mouse.y, mouse.z, _lw);
+  const maxL = worldPerPx() * Math.min(dims[0], dims[1]) * 0.45;
+  const fall = (d) => 1 - THREE.MathUtils.smoothstep(d, maxL, maxL * 1.3);
+  const hubA = new Float32Array(LKC);
+  // 중심: 0 = 리더, 나머지 = 리더 근처에서 고른 부리더
+  for (let c = 0; c < LKC; c++) {
+    if (c === 0) { _hubP[0] = _lw[0]; _hubP[1] = _lw[1]; _hubP[2] = _lw[2]; hubA[0] = 1; continue; }
+    lkHubLife[c] += dt;
+    if (lkHub[c] < 0 || lkHub[c] >= n || lkHubLife[c] >= lkHubDur[c]) {
+      lkHub[c] = lkPick(_lw[0], _lw[1], _lw[2], 40, -1, maxL * (0.25 + 0.45 * Math.random()));
+      lkHubDur[c] = 5 + Math.random() * 6;
+      lkHubLife[c] = lkHub[c] >= 0 && links.op < 0.05 ? Math.random() * lkHubDur[c] * 0.5 : 0;
+    }
+    boidW(lkHub[c], _hubP, c * 3);
+    const d = Math.hypot(_hubP[c * 3] - _lw[0], _hubP[c * 3 + 1] - _lw[1], _hubP[c * 3 + 2] - _lw[2]);
+    hubA[c] = lkEnv(lkHubLife[c], lkHubDur[c]) * fall(d * 0.8);
+  }
+  const op = links.op * hand.linkOpacity;
+  let q = 0;
+  // 선분 (x0..→x1..), 각 끝의 색 = 개체의 흔적 색(텍스처 색)
+  const seg = (ax, ay, az, ia, aa, bx, by, bz, ib, ab) => {
+    for (let k = 0; k < 4; k++) {
+      const v = q * 4 + k;
+      lkA[v * 3] = ax; lkA[v * 3 + 1] = ay; lkA[v * 3 + 2] = az;
+      lkB[v * 3] = bx; lkB[v * 3 + 1] = by; lkB[v * 3 + 2] = bz;
+      lkCA[v * 4] = trCol[ia * 3]; lkCA[v * 4 + 1] = trCol[ia * 3 + 1]; lkCA[v * 4 + 2] = trCol[ia * 3 + 2]; lkCA[v * 4 + 3] = aa;
+      lkCB[v * 4] = trCol[ib * 3]; lkCB[v * 4 + 1] = trCol[ib * 3 + 1]; lkCB[v * 4 + 2] = trCol[ib * 3 + 2]; lkCB[v * 4 + 3] = ab;
+    }
+    q++;
+  };
+  const _b2 = new Float32Array(3);
+  const memA = new Float32Array(LKN);
+  for (let c = 0; c < LKC; c++) {
+    const hx = _hubP[c * 3], hy = _hubP[c * 3 + 1], hz = _hubP[c * 3 + 2];
+    for (let k = 0; k < LKP; k++) {
+      const m = c * LKP + k;
+      lkLife[m] += dt;
+      if (lkBoid[m] < 0 || lkBoid[m] >= n || lkLife[m] >= lkDur[m]) {
+        lkBoid[m] = lkPick(hx, hy, hz, 40, lkHub[c], maxL * (c === 0 ? 0.8 : 0.55) * (0.12 + 0.88 * Math.random() ** 0.7));
+        lkDur[m] = 1.5 + Math.random() * 3.5;
+        lkLife[m] = links.op < 0.05 ? Math.random() * lkDur[m] : 0; // 처음엔 엇갈리게
+      }
+      const i = lkBoid[m];
+      boidW(i, _bp, 0);
+      const d = Math.hypot(_bp[0] - hx, _bp[1] - hy, _bp[2] - hz);
+      const a = lkEnv(lkLife[m], lkDur[m]) * fall(d) * hubA[c];
+      memA[m] = a;
+      // 중심 → 구성원 (리더 쪽 끝은 구성원 색, 조금 옅게)
+      const hubI = c === 0 ? i : lkHub[c];
+      seg(hx, hy, hz, hubI, a * op * 0.8, _bp[0], _bp[1], _bp[2], i, a * op);
+    }
+    // 구성원 → 다음 구성원: 삼각형 그물
+    for (let k = 0; k < LKP; k++) {
+      const m = c * LKP + k, m2 = c * LKP + ((k + 1) % LKP);
+      const a = Math.min(memA[m], memA[m2]) * op * 0.7;
+      boidW(lkBoid[m], _bp, 0); boidW(lkBoid[m2], _b2, 0);
+      seg(_bp[0], _bp[1], _bp[2], lkBoid[m], a, _b2[0], _b2[1], _b2[2], lkBoid[m2], a);
+    }
+  }
+  for (const k in lkAttrs) lkAttrs[k].needsUpdate = true;
+  renderer.getDrawingBufferSize(lkMat.uniforms.uRes.value).multiplyScalar(0.5);
+  lkMat.uniforms.uW.value = 0.5 * hand.linkWidth * renderer.getPixelRatio();
+  lkLines.visible = true;
+}
 // 텍스처 색 → 선 색: 이미지의 주요 색(색상 칸 12개 + 무채색 1칸)을 최대 3개 뽑아 팔레트로.
 // 개체마다 팔레트 중 하나 (면적 비율대로) → 두 색 이미지면 두 색 선이 섞여 나옴
 const PAL = 3;
@@ -1468,6 +1617,9 @@ fH.add(hand, 'randomness', 0, 1, 0.01).name('리더와의 상호작용 무작위
 fH.add(hand, 'trail').name('손 흔적 선 (텍스처 색)');
 fH.add(hand, 'trailSeconds', 0.5, 6, 0.1).name('흔적 길이 (초)');
 fH.add(hand, 'trailOpacity', 0, 1, 0.01).name('흔적 진하기');
+fH.add(hand, 'links').name('리더 연결선');
+fH.add(hand, 'linkOpacity', 0, 1, 0.01).name('연결선 진하기');
+fH.add(hand, 'linkWidth', 0.5, 5, 0.1).name('연결선 굵기 (px)');
 fH.add(hand, 'preview').name('카메라 미리보기').onChange((v) => { handCanvas.style.display = v && hand.enabled ? 'block' : 'none'; });
 if (hand.enabled) startHand(); // 기본: 시작하자마자 카메라 손 인식
 
@@ -1511,10 +1663,11 @@ function frame(dt) {
   trailUpdate(dt);
   const t1 = PROF ? performance.now() : 0;
   updateInstances(dt);
+  updateLinks(dt);
   if (PROF) { prof.sim += t1 - t0; prof.inst += performance.now() - t1; prof.n++; }
 }
 if (location.search.includes('debug')) window.__flock = {
-  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, applyHandLandmarks, trail, trLines, layerRGB,
+  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, applyHandLandmarks, trail, trLines, layerRGB, links, lkLines,
   // 검증용: 고정 dt로 n프레임 진행
   step(n, dt = 1 / 60) { for (let k = 0; k < n; k++) frame(dt); },
 };
