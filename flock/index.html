@@ -188,18 +188,25 @@ texArray.needsUpdate = true;
 const material = new THREE.MeshStandardMaterial({
   color: 0xffffff, roughness: 1.0, metalness: 0.0, side: THREE.DoubleSide,
 });
+// 리더 개체: 색 고정 (조명·텍스처 없이 이 색 그대로)
+const LEADER_BODY = { value: new THREE.Color('#79fb0e') }, LEADER_IDX = { value: -1 };
 material.onBeforeCompile = (shader) => {
   shader.uniforms.uTexArr = { value: texArray };
+  shader.uniforms.uLeadCol = LEADER_BODY;
+  shader.uniforms.uLeader = LEADER_IDX;
   shader.vertexShader = shader.vertexShader
     .replace('#include <common>', `#include <common>
       attribute float aSide;
       attribute float aAngle;
       attribute float aType;
+      uniform int uLeader;
       varying vec2 vSpreadUv;
-      varying float vType;`)
+      varying float vType;
+      varying float vLead;`)
     .replace('#include <uv_vertex>', `#include <uv_vertex>
       vSpreadUv = uv;
-      vType = aType;`)
+      vType = aType;
+      vLead = gl_InstanceID == uLeader ? 1.0 : 0.0;`)
     // 각 페이지는 접지선을 축으로 강체 회전 (휘거나 늘어나지 않음)
     .replace('#include <beginnormal_vertex>', `
       float cA = cos(aAngle), sA = sin(aAngle);
@@ -212,8 +219,12 @@ material.onBeforeCompile = (shader) => {
   shader.fragmentShader = shader.fragmentShader
     .replace('#include <common>', `#include <common>
       uniform highp sampler2DArray uTexArr;
+      uniform vec3 uLeadCol;
       varying vec2 vSpreadUv;
-      varying float vType;`)
+      varying float vType;
+      varying float vLead;`)
+    .replace('#include <opaque_fragment>', `if (vLead > 0.5) outgoingLight = uLeadCol;
+      #include <opaque_fragment>`)
     .replace('#include <map_fragment>', `
       if (gl_FrontFacing && vType > -0.5) {
         vec4 t = texture(uTexArr, vec3(vSpreadUv, floor(vType + 0.5)));
@@ -1240,6 +1251,7 @@ function trailUpdate(dt) {
     trail.live = false; trLines.visible = false; trail.opacity = 0; return;
   }
   trail.n = params.count;
+  trailLeaderColor();
   const interval = Math.max(hand.trailSeconds, 0.2) / (TR - 1);
   trail.acc += dt; trail.t += dt;
   if (trail.reset) slotT.fill(trail.t);
@@ -1530,6 +1542,24 @@ function neonOf(i, r, g, b) {
   _col.setHSL(h, 1, 0.55, THREE.SRGBColorSpace);
   NEON[i * 3] = _col.r; NEON[i * 3 + 1] = _col.g; NEON[i * 3 + 2] = _col.b;
 }
+// 리더의 흔적도 리더 색으로 (리더가 바뀌면 이전 리더는 원래 색으로)
+let _trLeadColored = -1;
+function trailPaint(i, r, g, b) {
+  for (let s = 0; s < TR; s++) { const o = (s * MAX + i) * 3; trCol[o] = r; trCol[o + 1] = g; trCol[o + 2] = b; }
+  trColAttr.needsUpdate = true;
+}
+function boidTrailRGB(i) {
+  const t = Math.round(aType.array[i]);
+  if (t < 0) return [1, 1, 1];
+  const o = t * PAL * 4; return [layerPal[o], layerPal[o + 1], layerPal[o + 2]];
+}
+function trailLeaderColor() {
+  const L = hand.leader;
+  if (L === _trLeadColored) return;
+  if (_trLeadColored >= 0) trailPaint(_trLeadColored, ...boidTrailRGB(_trLeadColored));
+  if (L >= 0) { const c = LEADER_BODY.value; trailPaint(L, c.r, c.g, c.b); }
+  _trLeadColored = L;
+}
 function trailFillColors() {
   for (let i = 0; i < MAX; i++) {
     const t = Math.round(aType.array[i]);
@@ -1542,6 +1572,7 @@ function trailFillColors() {
     neonOf(i, cr, cg, cb);
   }
   trColAttr.needsUpdate = true;
+  _trLeadColored = -1; // 리더 흔적 색을 다시 칠하도록
 }
 
 // =====================================================================
@@ -1566,9 +1597,9 @@ layerCanvas.width = LAYER_W; layerCanvas.height = LAYER_H;
 const lctx = layerCanvas.getContext('2d', { willReadFrequently: true });
 
 // 이미지를 레이어에 비율 유지로 배치 (늘리지 않음). 남는 부분은 종이 흰색.
-function writeLayer(layer, img) {
+function writeLayer(layer, img, fill = '#fff') {
   lctx.setTransform(1, 0, 0, 1, 0, 0);
-  lctx.fillStyle = '#fff';
+  lctx.fillStyle = fill;
   lctx.fillRect(0, 0, LAYER_W, LAYER_H);
   if (img) {
     const iw = img.naturalWidth, ih = img.naturalHeight;
@@ -1602,6 +1633,7 @@ async function setTypeImage(index, file) {
     if (!img.naturalWidth) throw new Error('size');
     writeLayer(index, img);
     slots[index].loaded = true;
+    slots[index].isDefault = false;
     slots[index].name = file.name;
     reassignTypes();
     toast(`타입 ${TYPE_LETTERS[index]}: ${file.name}`);
@@ -1611,12 +1643,20 @@ async function setTypeImage(index, file) {
     toast(`타입 ${TYPE_LETTERS[index]} 이미지를 불러오지 못했습니다 (${file.name})`, true);
   }
 }
+// 기본색: 이미지가 없을 때 타입 1–3은 이 색 한 장 (흔적 색도 이 색)
+const DEFAULT_TYPE_COLORS = ['#c1e3f5', '#006d00', '#ffffff'];
+function setDefaultType(index) {
+  const c = DEFAULT_TYPE_COLORS[index];
+  writeLayer(index, null, c || '#fff');
+  slots[index].loaded = !!c;
+  slots[index].isDefault = !!c;
+  slots[index].name = c ? `기본색 ${c}` : '—';
+}
 function clearType(index) {
-  writeLayer(index, null);
-  slots[index].loaded = false;
-  slots[index].name = '—';
+  setDefaultType(index); // 기본색이 있는 타입은 기본색으로 돌아감
   reassignTypes();
 }
+DEFAULT_TYPE_COLORS.forEach((_, i) => setDefaultType(i));
 
 const fileInput = document.createElement('input');
 fileInput.type = 'file';
@@ -1638,7 +1678,7 @@ addEventListener('drop', async (e) => {
   const files = [...e.dataTransfer.files].filter(isImageFile);
   let cursor = 0;
   for (const f of files) {
-    let idx = slots.findIndex((s, i) => i >= cursor && !s.loaded);
+    let idx = slots.findIndex((s, i) => i >= cursor && (!s.loaded || s.isDefault)); // 빈 타입·기본색 타입부터
     if (idx < 0) idx = cursor % slots.length;
     cursor = idx + 1;
     slots[idx].loaded = true; // 순서 예약
@@ -1729,7 +1769,7 @@ TYPE_LETTERS.forEach((letter, i) => {
   typeControllers.push(fT.add(slots[i], 'name').name(`${letter}`).disable());
   fT.add({ f() { pickType(i); } }, 'f').name(`${letter} 업로드 / 교체`);
 });
-fT.add({ f() { slots.forEach((_, i) => { if (slots[i].loaded) clearType(i); }); } }, 'f').name('모두 제거');
+fT.add({ f() { slots.forEach((_, i) => { if (slots[i].loaded) clearType(i); }); } }, 'f').name('모두 제거 (기본색으로)');
 // D–F는 접어 둔 느낌으로: 처음엔 A–C만 보이도록 GUI 간결화
 fT.controllers.forEach((c, k) => { if (k >= 6 && k < 12) c.hide(); });
 fT.add({ more: false }, 'more').name('D–F 타입 보기').onChange((v) => {
@@ -1852,6 +1892,7 @@ function frame(dt) {
   trailUpdate(dt);
   const t1 = PROF ? performance.now() : 0;
   updateInstances(dt);
+  LEADER_IDX.value = hand.leader < params.count ? hand.leader : -1;
   updateLinks(dt);
   if (PROF) { prof.sim += t1 - t0; prof.inst += performance.now() - t1; prof.n++; }
 }
