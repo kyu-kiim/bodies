@@ -435,7 +435,10 @@ const hand = {
   trailOpacity: 0.85,
   links: true,           // 리더(손)와 개체들을 잇는 직선 그물
   linkOpacity: 0.9,
-  linkWidth: 1.6,        // 연결선 굵기 (px)
+  linkWidth: 2.2,        // 연결선 심 굵기 (px) — 주변에 네온 번짐이 더해짐
+  linkGlow: 1,           // 네온 번짐 세기
+  leaderColor: '#ff1fd2',// 리더 테두리 원 색 (네온)
+  ring: true,            // 리더 바깥 테두리 원
 };
 let handLM = null, handVideo = null, handStream = null, handLastT = -1;
 const handCanvas = document.createElement('canvas');
@@ -1193,10 +1196,10 @@ for (const k in lkAttrs) lkGeo.setAttribute(k, lkAttrs[k]);
 lkGeo.setAttribute('aT', new THREE.BufferAttribute(lkT, 2));
 lkGeo.setIndex(new THREE.BufferAttribute(lkIdx, 1));
 const lkMat = new THREE.ShaderMaterial({
-  transparent: true, depthWrite: false, side: THREE.DoubleSide,
-  uniforms: { uRes: { value: new THREE.Vector2(1, 1) }, uW: { value: 2 } },
+  transparent: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide,
+  uniforms: { uRes: { value: new THREE.Vector2(1, 1) }, uW: { value: 2 }, uCore: { value: 1 }, uGlow: { value: 1 } },
   vertexShader: `attribute vec3 aB; attribute vec2 aT; attribute vec4 aCA, aCB;
-    uniform vec2 uRes; uniform float uW; varying vec4 vC;
+    uniform vec2 uRes; uniform float uW; varying vec4 vC; varying float vD;
     void main() {
       vec4 pa = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       vec4 pb = projectionMatrix * modelViewMatrix * vec4(aB, 1.0);
@@ -1205,10 +1208,18 @@ const lkMat = new THREE.ShaderMaterial({
       vec2 d = sb - sa; d = length(d) > 1e-5 ? normalize(d) : vec2(1.0, 0.0);
       p.xy += vec2(-d.y, d.x) * aT.y * uW / uRes * p.w;
       vC = aT.x < 0.5 ? aCA : aCB;
+      vD = aT.y * uW; // 선 중심에서의 거리 (px)
       gl_Position = p;
     }`,
-  fragmentShader: `varying vec4 vC;
-    void main() { if (vC.a < 0.004) discard; gl_FragColor = vC;
+  // 네온: 가운데는 하얗게 달아오른 심, 바깥으로 같은 색이 번짐
+  fragmentShader: `varying vec4 vC; varying float vD; uniform float uCore, uGlow, uW;
+    void main() {
+      float d = abs(vD);
+      float core = 1.0 - smoothstep(uCore - 0.7, uCore + 0.7, d);
+      float g = exp(-d * d / (2.0 * pow(uW * 0.38, 2.0))) * 0.55 * uGlow;
+      float a = vC.a * max(core, g);
+      if (a < 0.004) discard;
+      gl_FragColor = vec4(mix(vC.rgb, vec3(1.0), core * 0.45), a);
       #include <colorspace_fragment>
     }`,
 });
@@ -1246,11 +1257,12 @@ function updateLinks(dt) {
   const want = hand.links && handIsActive() ? 1 : 0;
   links.op += (want - links.op) * Math.min(1, dt * (want ? 2.5 : 0.9));
   if (!links.live) {
-    if (!want) { lkLines.visible = false; return; }
+    if (!want) { lkLines.visible = false; ring.visible = false; return; }
     links.live = true;
     lkBoid.fill(-1); lkHub.fill(-1);
-  } else if (!want && links.op < 0.003) { links.live = false; lkLines.visible = false; links.op = 0; return; }
+  } else if (!want && links.op < 0.003) { links.live = false; lkLines.visible = false; ring.visible = false; links.op = 0; return; }
   const n = params.count;
+  _col.set(hand.leaderColor); leaderRGB[0] = _col.r; leaderRGB[1] = _col.g; leaderRGB[2] = _col.b;
   simToWorld(mouse.x, mouse.y, mouse.z, _lw);
   const maxL = worldPerPx() * Math.min(dims[0], dims[1]) * 0.45;
   const fall = (d) => 1 - THREE.MathUtils.smoothstep(d, maxL, maxL * 1.3);
@@ -1276,8 +1288,9 @@ function updateLinks(dt) {
       const v = q * 4 + k;
       lkA[v * 3] = ax; lkA[v * 3 + 1] = ay; lkA[v * 3 + 2] = az;
       lkB[v * 3] = bx; lkB[v * 3 + 1] = by; lkB[v * 3 + 2] = bz;
-      lkCA[v * 4] = trCol[ia * 3]; lkCA[v * 4 + 1] = trCol[ia * 3 + 1]; lkCA[v * 4 + 2] = trCol[ia * 3 + 2]; lkCA[v * 4 + 3] = aa;
-      lkCB[v * 4] = trCol[ib * 3]; lkCB[v * 4 + 1] = trCol[ib * 3 + 1]; lkCB[v * 4 + 2] = trCol[ib * 3 + 2]; lkCB[v * 4 + 3] = ab;
+      const A = ia < 0 ? leaderRGB : NEON, oa = ia < 0 ? 0 : ia * 3, B = ib < 0 ? leaderRGB : NEON, ob = ib < 0 ? 0 : ib * 3;
+      lkCA[v * 4] = A[oa]; lkCA[v * 4 + 1] = A[oa + 1]; lkCA[v * 4 + 2] = A[oa + 2]; lkCA[v * 4 + 3] = aa;
+      lkCB[v * 4] = B[ob]; lkCB[v * 4 + 1] = B[ob + 1]; lkCB[v * 4 + 2] = B[ob + 2]; lkCB[v * 4 + 3] = ab;
     }
     q++;
   };
@@ -1298,9 +1311,9 @@ function updateLinks(dt) {
       const d = Math.hypot(_bp[0] - hx, _bp[1] - hy, _bp[2] - hz);
       const a = lkEnv(lkLife[m], lkDur[m]) * fall(d) * hubA[c];
       memA[m] = a;
-      // 중심 → 구성원 (리더 쪽 끝은 구성원 색, 조금 옅게)
-      const hubI = c === 0 ? i : lkHub[c];
-      seg(hx, hy, hz, hubI, a * op * 0.8, _bp[0], _bp[1], _bp[2], i, a * op);
+      // 중심 → 구성원 (리더 쪽 끝은 리더 색 → 구성원 네온색으로 번져감)
+      const hubI = c === 0 ? -1 : lkHub[c];
+      seg(hx, hy, hz, hubI, a * op, _bp[0], _bp[1], _bp[2], i, a * op);
     }
     // 구성원 → 다음 구성원: 삼각형 그물
     for (let k = 0; k < LKP; k++) {
@@ -1312,8 +1325,56 @@ function updateLinks(dt) {
   }
   for (const k in lkAttrs) lkAttrs[k].needsUpdate = true;
   renderer.getDrawingBufferSize(lkMat.uniforms.uRes.value).multiplyScalar(0.5);
-  lkMat.uniforms.uW.value = 0.5 * hand.linkWidth * renderer.getPixelRatio();
+  const pr = renderer.getPixelRatio();
+  lkMat.uniforms.uCore.value = 0.5 * hand.linkWidth * pr;
+  lkMat.uniforms.uW.value = (0.5 * hand.linkWidth + 6 * hand.linkGlow) * pr; // 번짐까지 포함한 띠 반폭
+  lkMat.uniforms.uGlow.value = hand.linkGlow;
   lkLines.visible = true;
+  updateRing(dt);
+}
+// ---- 리더 바깥 테두리 원: 화면을 향한 네온 고리. 반지름 = 손 모양 (주먹 작게, 편 손 크게) + 호흡 ----
+const ringMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, depthTest: false,
+  uniforms: { uRes: { value: new THREE.Vector2(1, 1) }, uR: { value: 40 }, uCol: { value: new THREE.Color() }, uOp: { value: 0 }, uLw: { value: 2 }, uT: { value: 0 } },
+  vertexShader: `uniform vec2 uRes; uniform float uR; varying vec2 vP;
+    void main() {
+      vec4 c = projectionMatrix * modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+      float ext = uR * 1.6 + 24.0;
+      vP = position.xy * ext;            // px
+      c.xy += position.xy * ext / uRes * c.w;
+      gl_Position = c;
+    }`,
+  fragmentShader: `uniform float uR, uOp, uLw, uT; uniform vec3 uCol; varying vec2 vP;
+    void main() {
+      float r = length(vP);
+      float d = abs(r - uR);
+      float core = 1.0 - smoothstep(uLw - 0.7, uLw + 0.7, d);
+      float glow = exp(-d * d / (2.0 * 7.0 * 7.0)) * 0.6;
+      // 바깥으로 퍼져나가는 두 번째 물결
+      float wr = uR * (1.0 + fract(uT * 0.45) * 0.6), wd = abs(r - wr);
+      float wave = exp(-wd * wd / 8.0) * (1.0 - fract(uT * 0.45)) * 0.5;
+      float dot_ = 1.0 - smoothstep(2.5, 4.0, r); // 리더 중심 점
+      float a = uOp * max(max(core, glow), max(wave, dot_));
+      if (a < 0.004) discard;
+      gl_FragColor = vec4(mix(uCol, vec3(1.0), max(core, dot_) * 0.45), a);
+      #include <colorspace_fragment>
+    }`,
+});
+const ring = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), ringMat);
+ring.frustumCulled = false; ring.visible = false; ring.renderOrder = 3;
+scene.add(ring);
+function updateRing(dt) {
+  ring.visible = hand.ring;
+  if (!hand.ring) return;
+  ring.position.set(_lw[0], _lw[1], _lw[2]);
+  const pr = renderer.getPixelRatio();
+  renderer.getDrawingBufferSize(ringMat.uniforms.uRes.value).multiplyScalar(0.5);
+  ringMat.uniforms.uT.value += dt;
+  const breathe = 1 + 0.06 * Math.sin(ringMat.uniforms.uT.value * 2.2);
+  ringMat.uniforms.uR.value = THREE.MathUtils.lerp(26, 72, hand.open) * breathe * pr;
+  ringMat.uniforms.uLw.value = 1.2 * pr;
+  ringMat.uniforms.uCol.value.set(hand.leaderColor);
+  ringMat.uniforms.uOp.value = links.op;
 }
 // 텍스처 색 → 선 색: 이미지의 주요 색(색상 칸 12개 + 무채색 1칸)을 최대 3개 뽑아 팔레트로.
 // 개체마다 팔레트 중 하나 (면적 비율대로) → 두 색 이미지면 두 색 선이 섞여 나옴
@@ -1349,6 +1410,18 @@ function layerColor(layer, px) {
     layerPal.set([_col.r, _col.g, _col.b, k < pick.length - 1 ? cum : 1], o + k * 4);
   }
 }
+// 연결선용 네온색: 텍스처 색의 색상(hue)은 그대로, 채도·밝기를 최대로. 무채색이면 네온 팔레트에서
+const NEON = new Float32Array(MAX * 3);
+const leaderRGB = new Float32Array(3);
+const NEON_HUES = [0.89, 0.53, 0.33, 0.08, 0.76, 0.15];
+const _hsl = {};
+function neonOf(i, r, g, b) {
+  _col.setRGB(r, g, b); // linear
+  _col.getHSL(_hsl, THREE.SRGBColorSpace);
+  const h = _hsl.s < 0.15 || _hsl.l > 0.95 || _hsl.l < 0.04 ? NEON_HUES[Math.floor(uTrail[i] * NEON_HUES.length) % NEON_HUES.length] : _hsl.h;
+  _col.setHSL(h, 1, 0.55, THREE.SRGBColorSpace);
+  NEON[i * 3] = _col.r; NEON[i * 3 + 1] = _col.g; NEON[i * 3 + 2] = _col.b;
+}
 function trailFillColors() {
   for (let i = 0; i < MAX; i++) {
     const t = Math.round(aType.array[i]);
@@ -1359,6 +1432,7 @@ function trailFillColors() {
       o += k * 4; cr = layerPal[o]; cg = layerPal[o + 1]; cb = layerPal[o + 2];
     }
     for (let s = 0; s < TR; s++) { const o = (s * MAX + i) * 3; trCol[o] = cr; trCol[o + 1] = cg; trCol[o + 2] = cb; }
+    neonOf(i, cr, cg, cb);
   }
   trColAttr.needsUpdate = true;
 }
@@ -1619,7 +1693,10 @@ fH.add(hand, 'trailSeconds', 0.5, 6, 0.1).name('흔적 길이 (초)');
 fH.add(hand, 'trailOpacity', 0, 1, 0.01).name('흔적 진하기');
 fH.add(hand, 'links').name('리더 연결선');
 fH.add(hand, 'linkOpacity', 0, 1, 0.01).name('연결선 진하기');
-fH.add(hand, 'linkWidth', 0.5, 5, 0.1).name('연결선 굵기 (px)');
+fH.add(hand, 'linkWidth', 0.5, 6, 0.1).name('연결선 굵기 (px)');
+fH.add(hand, 'linkGlow', 0, 2, 0.01).name('네온 번짐');
+fH.add(hand, 'ring').name('리더 테두리 원');
+fH.addColor(hand, 'leaderColor').name('리더 색');
 fH.add(hand, 'preview').name('카메라 미리보기').onChange((v) => { handCanvas.style.display = v && hand.enabled ? 'block' : 'none'; });
 if (hand.enabled) startHand(); // 기본: 시작하자마자 카메라 손 인식
 
