@@ -433,12 +433,13 @@ const hand = {
   trail: true,           // 손이 조종하는 동안 개체 뒤에 텍스처 색 선
   trailSeconds: 2.5,     // 선의 길이 (초)
   trailOpacity: 0.85,
+  trailWidthMin: 0.4,    // 흔적 굵기: 날개를 다 접었을 때 (px)
+  trailWidthMax: 3.2,    // 날개를 활짝 폈을 때 (px)
   trailErase: true,      // 이미 지나간 경로를 (다른 새가, 또는 자기가 다시) 지나가면 그 아래의 옛 흔적을 지움
   eraseDelay: 0.25,      // 다른 새가 지나간 뒤 몇 초 차이부터 지울지 (바로 뒤따르는 새의 흔적까지 다 지우지 않게)
   links: true,           // 리더(손)와 개체들을 잇는 직선 그물
   linkOpacity: 0.9,
-  linkWidth: 2.2,        // 연결선 심 굵기 (px) — 주변에 네온 번짐이 더해짐
-  linkGlow: 1,           // 네온 번짐 세기
+  linkWidth: 1.6,        // 연결선 굵기 (px)
   leaderColor: '#2bff6e',// 연결선·리더 원 색 (네온 그린 하나로 통일)
   ringRadius: 14,        // 리더 원 반지름 (px)
   ring: true,            // 리더 바깥 테두리 원
@@ -1003,6 +1004,7 @@ function updateInstances(dt) {
   const meanPhase = Math.atan2(globalSin, globalCos);
   const kSync = 6 * params.sync;
   const maxA = THREE.MathUtils.degToRad(params.maxAngle);
+  const cosMaxA = Math.min(Math.cos(maxA * 1.15), 0.999);
   const rotK = 1 - Math.exp(-dt * 10);
   const bankK = 1 - Math.exp(-dt * 4);
   const velK = 1 - Math.exp(-dt * 7); // 진행 방향 평활 (약 0.15초)
@@ -1050,7 +1052,6 @@ function updateInstances(dt) {
     _p.set(rx(lx, ly, lz) + SIM_C.x, ry(lx, ly, lz) + SIM_C.y, rz(lx, ly, lz) + SIM_C.z);
     _m.compose(_p, quat[i], _s);
     _m.toArray(arr, i * 16);
-    if (trail.live) trailWrite(i, _p.x, _p.y, _p.z);
 
     // 날갯짓: 상승·가속할수록 크고 빠르게, 하강할 때는 작게(활공)
     const thrust = THREE.MathUtils.clamp((ax * fx + ay * fy + az * fz) / mf, -1, 1);
@@ -1061,6 +1062,8 @@ function updateInstances(dt) {
     if (phase[i] > 1e4) phase[i] -= TAU * 1000;
     const off = params.phaseVar * (1 - params.sync) * uPhase[i] * TAU;
     aAngle.array[i] = maxA * (1 + 0.15 * uAmp[i]) * ampS[i] * wave(phase[i] + off);
+    // 흔적: 그 순간의 펼침 (페이지가 평평할수록 1, 최대로 접힐수록 0)
+    if (trail.live) trailWrite(i, _p.x, _p.y, _p.z, Math.max(0, (Math.cos(aAngle.array[i]) - cosMaxA) / (1 - cosMaxA)));
   }
   mesh.instanceMatrix.needsUpdate = true;
   aAngle.needsUpdate = true;
@@ -1073,13 +1076,21 @@ function updateInstances(dt) {
 //  - 오래된 칸일수록 투명, 손이 사라지면 서서히 사라짐
 // =====================================================================
 const TR = 64; // 선 하나의 점 개수
-const trPos = new Float32Array(MAX * TR * 3);
+// 흔적 = 굵기가 변하는 띠. 각 점은 [x, y, z, 펼침(0=접힘…1=활짝)] — 그 순간 날개(페이지)가 얼마나 펼쳐졌는지가 그 자리의 굵기.
+// 기록은 링 버퍼 [칸][개체], 마지막에 0번 칸의 사본(TR번)을 두어 '칸 s → s+1' 선분을 인스턴스 하나로 읽음.
+const TRS = 4;
+const trData = new Float32Array(MAX * (TR + 1) * TRS);
 const trCol = new Float32Array(MAX * TR * 3).fill(1);
-const trGeo = new THREE.BufferGeometry();
-const trPosAttr = new THREE.BufferAttribute(trPos, 3).setUsage(THREE.DynamicDrawUsage);
-const trColAttr = new THREE.BufferAttribute(trCol, 3);
-trGeo.setAttribute('position', trPosAttr);
+const trBuf = new THREE.InstancedInterleavedBuffer(trData, TRS, 1).setUsage(THREE.DynamicDrawUsage);
+const trGeo = new THREE.InstancedBufferGeometry();
+// 기본 사각형: x = 선분의 어느 끝(0/1), y = 띠의 어느 쪽(−1/1)
+trGeo.setAttribute('position', new THREE.Float32BufferAttribute([0, -1, 0, 0, 1, 0, 1, -1, 0, 1, 1, 0], 3));
+trGeo.setIndex([0, 2, 1, 1, 2, 3]);
+trGeo.setAttribute('aA', new THREE.InterleavedBufferAttribute(trBuf, 4, 0));
+trGeo.setAttribute('aB', new THREE.InterleavedBufferAttribute(trBuf, 4, MAX * TRS)); // 한 칸 뒤 (= 더 새 점)
+const trColAttr = new THREE.InstancedBufferAttribute(trCol, 3);
 trGeo.setAttribute('aColor', trColAttr);
+trGeo.instanceCount = TR * MAX;
 // ---- 지나간 자리 기록 (화면을 작은 칸으로 나눈 격자): 칸마다 마지막으로 지나간 시각·개체 ----
 // 흔적의 각 점은 자기가 찍힌 시각을 알고, 그 뒤에 누군가 그 칸을 다시 지나갔으면 지워짐
 let GW = 240, GH = 135, trReady = false;
@@ -1098,76 +1109,92 @@ function makeGrid() {
 makeGrid();
 const slotT = new Float32Array(TR);
 const trMat = new THREE.ShaderMaterial({
-  transparent: true, depthWrite: false,
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
   defines: { NMAX: MAX, TR },
-  uniforms: { uHead: { value: 0 }, uFrac: { value: 0 }, uOpacity: { value: 0 },
-    uGrid: { value: gridTex }, uSlotT: { value: slotT }, uNow: { value: 0 }, uErase: { value: 1 }, uDelay: { value: 0.25 } },
+  uniforms: { uHead: { value: 0 }, uFrac: { value: 0 }, uOpacity: { value: 0 }, uCount: { value: 0 },
+    uRes: { value: new THREE.Vector2(1, 1) }, uWMin: { value: 0.5 }, uWMax: { value: 3 },
+    uGrid: { value: gridTex }, uSlotT: { value: slotT }, uErase: { value: 1 }, uDelay: { value: 0.25 } },
   vertexShader: `
+    attribute vec4 aA, aB;
     attribute vec3 aColor;
-    uniform float uHead, uFrac, uOpacity, uNow, uErase, uDelay;
+    uniform float uHead, uFrac, uOpacity, uErase, uDelay, uWMin, uWMax;
+    uniform int uCount;
+    uniform vec2 uRes;
     uniform float uSlotT[TR];
     uniform highp sampler2D uGrid;
     varying vec4 vC;
-    void main() {
-      int slot = gl_VertexID / NMAX;
-      int boid = gl_VertexID - slot * NMAX;
+    varying float vD, vHW;
+    // 그 점의 투명도: 오래될수록 옅게 + 그 뒤에 같은 자리를 누가 다시 지나갔으면 지움
+    float alphaAt(int slot, int boid, vec4 clip) {
       int age = (int(uHead) - slot + TR) % TR;
-      float a = age == 0 ? 0.0 : float(age) - 1.0 + uFrac;  // 칸이 넘어갈 때도 부드럽게
+      float a = age == 0 ? 0.0 : float(age) - 1.0 + uFrac;
       float t = clamp(a / float(TR - 2), 0.0, 1.0);
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      float alpha = uOpacity * pow(1.0 - t, 1.4);
-      // 다시 지나간 경로 지우기: 이 점이 찍힌 뒤 같은 칸을 다른 새가 지나갔거나, 한참 뒤 자기가 다시 지나갔으면
+      float alpha = pow(1.0 - t, 1.4);
       if (uErase > 0.5 && age > 0) {
-        vec2 uv = clamp(gl_Position.xy / gl_Position.w * 0.5 + 0.5, 0.0, 1.0);
+        vec2 uv = clamp(clip.xy / clip.w * 0.5 + 0.5, 0.0, 1.0);
         vec2 g = texture(uGrid, uv).rg;
         float since = g.r - uSlotT[slot];
         float delay = abs(g.g - float(boid)) < 0.5 ? 1.2 : uDelay;
         alpha *= 1.0 - smoothstep(delay, delay + 0.2, since);
       }
-      vC = vec4(aColor, alpha);
+      return alpha;
+    }
+    void main() {
+      int slot = gl_InstanceID / NMAX;
+      int boid = gl_InstanceID - slot * NMAX;
+      // 쓰지 않는 개체, '가장 새 점 → 가장 오래된 점' 선분은 그리지 않음
+      if (boid >= uCount || slot == int(uHead)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vC = vec4(0.0); return; }
+      int slotB = slot + 1 == TR ? 0 : slot + 1;
+      vec4 pa = projectionMatrix * modelViewMatrix * vec4(aA.xyz, 1.0);
+      vec4 pb = projectionMatrix * modelViewMatrix * vec4(aB.xyz, 1.0);
+      bool endB = position.x > 0.5;
+      vec4 p = endB ? pb : pa;
+      // 굵기: 그 순간의 펼침 (활짝 = 굵게, 접힘 = 가늘게)
+      float w = mix(uWMin, uWMax, endB ? aB.w : aA.w);
+      float hw = max(w * 0.5, 0.5);
+      vec2 sa = pa.xy / max(pa.w, 1e-4) * uRes, sb = pb.xy / max(pb.w, 1e-4) * uRes;
+      vec2 d = sb - sa; d = length(d) > 1e-5 ? normalize(d) : vec2(1.0, 0.0);
+      float ext = hw + 1.0; // +1px: 가장자리 부드럽게
+      p.xy += vec2(-d.y, d.x) * position.y * ext / uRes * p.w;
+      vD = position.y * ext; vHW = hw;
+      float a = endB ? alphaAt(slotB, boid, pb) : alphaAt(slot, boid, pa);
+      vC = vec4(aColor, uOpacity * a * min(1.0, w)); // 1px보다 가늘면 옅게
+      gl_Position = p;
     }`,
   fragmentShader: `
     varying vec4 vC;
+    varying float vD, vHW;
     void main() {
-      if (vC.a < 0.004) discard;
-      gl_FragColor = vC;
+      float a = vC.a * (1.0 - smoothstep(vHW - 0.5, vHW + 0.5, abs(vD)));
+      if (a < 0.004) discard;
+      gl_FragColor = vec4(vC.rgb, a);
       #include <colorspace_fragment>
     }`,
 });
 trReady = true;
-const trLines = new THREE.LineSegments(trGeo, [trMat]);
+const trLines = new THREE.Mesh(trGeo, trMat);
 trLines.frustumCulled = false;
 trLines.visible = false;
 scene.add(trLines);
 const trail = { live: false, head: 0, acc: 0, n: 0, reset: true, jumped: false, opacity: 0, t: 0 };
-// [칸 s][개체 i] ↔ 칸 s+1 을 잇는 선분. 칸 순서대로 놓아서 '가장 새 칸 → 가장 오래된 칸' 선분만 그룹으로 건너뜀
-function trailBuildIndex(n) {
-  const idx = new Uint32Array(TR * n * 2);
-  let k = 0;
-  for (let s = 0; s < TR; s++) {
-    const a = s * MAX, b = ((s + 1) % TR) * MAX;
-    for (let i = 0; i < n; i++) { idx[k++] = a + i; idx[k++] = b + i; }
-  }
-  trGeo.setIndex(new THREE.BufferAttribute(idx, 1));
-  trail.n = n;
-}
 let _trThr2 = 1;
-function trailWrite(i, x, y, z) {
+const trSet = (s, i, x, y, z, w) => {
+  let o = (s * MAX + i) * TRS; trData[o] = x; trData[o + 1] = y; trData[o + 2] = z; trData[o + 3] = w;
+  if (s === 0) { o = (TR * MAX + i) * TRS; trData[o] = x; trData[o + 1] = y; trData[o + 2] = z; trData[o + 3] = w; } // 사본
+};
+// open: 그 순간의 펼침 0(접힘)~1(활짝)
+function trailWrite(i, x, y, z, open) {
   const h = trail.head;
-  if (trail.reset) {
-    for (let s = 0; s < TR; s++) { const o = (s * MAX + i) * 3; trPos[o] = x; trPos[o + 1] = y; trPos[o + 2] = z; }
-    return;
-  }
+  if (trail.reset) { for (let s = 0; s < TR; s++) trSet(s, i, x, y, z, open); return; }
   // 경계를 넘어 반대편으로 순간 이동한 개체는 선을 끊음 (화면을 가로지르는 직선 방지)
-  const po = ((((h - 1 + TR) % TR) * MAX) + i) * 3;
-  const dx = x - trPos[po], dy = y - trPos[po + 1], dz = z - trPos[po + 2];
+  const po = ((((h - 1 + TR) % TR) * MAX) + i) * TRS;
+  const dx = x - trData[po], dy = y - trData[po + 1], dz = z - trData[po + 2];
   if (dx * dx + dy * dy + dz * dz > _trThr2) {
-    for (let s = 0; s < TR; s++) { const o = (s * MAX + i) * 3; trPos[o] = x; trPos[o + 1] = y; trPos[o + 2] = z; }
+    for (let s = 0; s < TR; s++) trSet(s, i, x, y, z, open);
     trail.jumped = true;
     return;
   }
-  const o = (h * MAX + i) * 3;
-  trPos[o] = x; trPos[o + 1] = y; trPos[o + 2] = z;
+  trSet(h, i, x, y, z, open);
   if (hand.trailErase) {
     const m = _pv, cw = m[3] * x + m[7] * y + m[11] * z + m[15];
     if (cw > 0) {
@@ -1190,7 +1217,7 @@ function trailUpdate(dt) {
   } else if (!want && trail.opacity < 0.003) {
     trail.live = false; trLines.visible = false; trail.opacity = 0; return;
   }
-  if (trail.n !== params.count) trailBuildIndex(params.count);
+  trail.n = params.count;
   const interval = Math.max(hand.trailSeconds, 0.2) / (TR - 1);
   trail.acc += dt; trail.t += dt;
   if (trail.reset) slotT.fill(trail.t);
@@ -1200,30 +1227,36 @@ function trailUpdate(dt) {
     trail.head = (trail.head + 1) % TR;
     slotT[trail.head] = trail.t;
     // 새 칸은 직전 위치에서 시작 (이번 프레임에 덮어씀)
-    trPos.copyWithin(trail.head * MAX * 3, prev * MAX * 3, (prev * MAX + params.count) * 3);
+    trData.copyWithin(trail.head * MAX * TRS, prev * MAX * TRS, (prev * MAX + params.count) * TRS);
+    if (trail.head === 0) trData.copyWithin(TR * MAX * TRS, 0, params.count * TRS);
   }
   _trThr2 = (worldPerPx() * 120) ** 2;
-  trMat.uniforms.uHead.value = trail.head;
-  trMat.uniforms.uFrac.value = Math.min(1, trail.acc / interval);
-  trMat.uniforms.uOpacity.value = trail.opacity * hand.trailOpacity;
-  trMat.uniforms.uNow.value = trail.t;
-  trMat.uniforms.uErase.value = hand.trailErase ? 1 : 0;
-  trMat.uniforms.uDelay.value = hand.eraseDelay;
+  const pr = renderer.getPixelRatio();
+  const u = trMat.uniforms;
+  u.uHead.value = trail.head;
+  u.uFrac.value = Math.min(1, trail.acc / interval);
+  u.uOpacity.value = trail.opacity * hand.trailOpacity;
+  u.uCount.value = params.count;
+  u.uErase.value = hand.trailErase ? 1 : 0;
+  u.uDelay.value = hand.eraseDelay;
+  u.uWMin.value = hand.trailWidthMin * pr;
+  u.uWMax.value = hand.trailWidthMax * pr;
+  renderer.getDrawingBufferSize(u.uRes.value).multiplyScalar(0.5);
+  trGeo.instanceCount = (TR - 1) * MAX + params.count;
   camera.updateMatrixWorld();
   _pvM.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse); _pv = _pvM.elements;
   trLines.visible = true;
 }
 function trailCommit() {
   const n = trail.n, h = trail.head;
-  trPosAttr.clearUpdateRanges();
-  if (!trail.reset && !trail.jumped) trPosAttr.addUpdateRange(h * MAX * 3, n * 3); // 가장 새 칸만
-  trPosAttr.needsUpdate = true;
+  trBuf.clearUpdateRanges();
+  if (!trail.reset && !trail.jumped) {
+    trBuf.addUpdateRange(h * MAX * TRS, n * TRS); // 가장 새 칸만
+    if (h === 0) trBuf.addUpdateRange(TR * MAX * TRS, n * TRS);
+  }
+  trBuf.needsUpdate = true;
   trail.reset = false; trail.jumped = false;
   if (hand.trailErase) gridTex.needsUpdate = true;
-  // 가장 새 칸 → 가장 오래된 칸 선분(칸 h의 묶음)만 빼고 그림
-  trGeo.clearGroups();
-  if (h > 0) trGeo.addGroup(0, h * n * 2, 0);
-  if (h < TR - 1) trGeo.addGroup((h + 1) * n * 2, (TR - 1 - h) * n * 2, 0);
 }
 // =====================================================================
 // 리더 연결선: 손이 조종하는 동안 리더(손 목표점)와 개체들, 개체끼리를 잇는 직선 그물
@@ -1269,10 +1302,9 @@ const lkMat = new THREE.ShaderMaterial({
     void main() {
       float d = abs(vD);
       float core = 1.0 - smoothstep(uCore - 0.7, uCore + 0.7, d);
-      float g = exp(-d * d / (2.0 * pow(uW * 0.38, 2.0))) * 0.55 * uGlow;
-      float a = vC.a * max(core, g);
+      float a = vC.a * core; // 번짐 없는 단색 선
       if (a < 0.004) discard;
-      gl_FragColor = vec4(mix(vC.rgb, vec3(1.0), core * 0.45), a);
+      gl_FragColor = vec4(vC.rgb, a);
       #include <colorspace_fragment>
     }`,
 });
@@ -1380,8 +1412,7 @@ function updateLinks(dt) {
   renderer.getDrawingBufferSize(lkMat.uniforms.uRes.value).multiplyScalar(0.5);
   const pr = renderer.getPixelRatio();
   lkMat.uniforms.uCore.value = 0.5 * hand.linkWidth * pr;
-  lkMat.uniforms.uW.value = (0.5 * hand.linkWidth + 6 * hand.linkGlow) * pr; // 번짐까지 포함한 띠 반폭
-  lkMat.uniforms.uGlow.value = hand.linkGlow;
+  lkMat.uniforms.uW.value = 0.5 * hand.linkWidth * pr + 1; // 띠 반폭 (+1px 가장자리 부드럽게)
   lkLines.visible = true;
   updateRing(dt);
 }
@@ -1735,12 +1766,13 @@ fH.add(hand, 'randomness', 0, 1, 0.01).name('리더와의 상호작용 무작위
 fH.add(hand, 'trail').name('손 흔적 선 (텍스처 색)');
 fH.add(hand, 'trailSeconds', 0.5, 6, 0.1).name('흔적 길이 (초)');
 fH.add(hand, 'trailOpacity', 0, 1, 0.01).name('흔적 진하기');
+fH.add(hand, 'trailWidthMin', 0.1, 6, 0.1).name('흔적 굵기: 접힘 (px)');
+fH.add(hand, 'trailWidthMax', 0.1, 10, 0.1).name('흔적 굵기: 펼침 (px)');
 fH.add(hand, 'trailErase').name('다시 지나간 경로 지우기');
 fH.add(hand, 'eraseDelay', 0, 2, 0.05).name('지우기 시차 (초)');
 fH.add(hand, 'links').name('리더 연결선');
 fH.add(hand, 'linkOpacity', 0, 1, 0.01).name('연결선 진하기');
 fH.add(hand, 'linkWidth', 0.5, 6, 0.1).name('연결선 굵기 (px)');
-fH.add(hand, 'linkGlow', 0, 2, 0.01).name('네온 번짐');
 fH.add(hand, 'ring').name('리더 테두리 원');
 fH.add(hand, 'ringRadius', 4, 60, 1).name('리더 원 반지름 (px)');
 fH.addColor(hand, 'leaderColor').name('연결선·리더 색');
