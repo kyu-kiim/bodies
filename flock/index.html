@@ -74,6 +74,7 @@ const params = {
   choreoRange: 1.0,    // 리더가 돌아다니는 범위 (1 = 화면 끝까지, 가끔 화면 밖으로)
   choreoTrail: 2.5,
   choreoVertical: 1,   // 리더의 위아래 이동 비율 (1 = 화면 전체, 작을수록 지면과 나란히)
+  choreoDepth: 1,      // 카메라 쪽으로 다가와 스쳐 지나가는 정도 (0 = 화면 깊이 가운데에서만)
   choreoSplit: 0,      // 두 번째 리더가 떨어지는 정도 (0 = 리더 하나). 크면 무리가 면으로 펼쳐져 접히고 갈라짐     // 무리가 리더의 지나온 길을 따라 길게 늘어지는 정도 (0 = 한 덩어리)
   choreoSwirl: 0.6,    // 리더 주위를 도는 소용돌이 (방향은 천천히 바뀜)
   choreoBreath: 14,    // 모였다 흩어지는 호흡 주기(초)
@@ -267,14 +268,16 @@ const SIM_M = new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().makeRotatio
 const camDist = () => camera.position.distanceTo(controls.target);
 const dims = [0, 0, 0];
 const worldPerPx = () => PX * params.spacing;
-let visFrac = 0.7;
+let visFrac = 0.7, depthK = 1.4;
 function updateDims() {
   const L = camDist();
-  const depthW = L * 0.5 * params.space;                        // 공간의 깊이 (world)
+  // 공간의 깊이 (world): 카메라 바로 앞(거리의 0.3배)부터 뒤쪽(1.7배)까지 → 무리가 카메라 가까이 스쳐 지나갈 수 있음
+  const depthW = L * 1.4 * params.space;
   const far = L + depthW * 0.5;             // 가장 깊은 곳에서도 화면을 다 덮도록 (경계가 화면 안에 보이지 않게)
   const halfH = far * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * params.space * 1.1;
   // 화면 중앙 깊이에서 실제로 보이는 범위가 공간의 몇 % 인지 (리더 이동 범위 계산용)
   visFrac = L / (far * 1.1);
+  depthK = depthW / L;
   const halfW = halfH * (innerWidth / innerHeight);
   const margin = 1.6 * params.scale;                             // 스프레드가 화면 밖에서 넘어가도록
   const k = 1 / worldPerPx();
@@ -626,7 +629,7 @@ function steerTo(x, y, z, vx, vy, vz, ms, mf) {
 
 // ---- 군무: 노이즈 경로를 따라 움직이는 리더 -------------------------
 // 서로 다른 주기의 사인을 겹친 부드러운 노이즈(반복이 거의 보이지 않음)
-const NZ = Array.from({ length: 18 }, () => [0.5 + Math.random(), Math.random() * Math.PI * 2]);
+const NZ = Array.from({ length: 21 }, () => [0.5 + Math.random(), Math.random() * Math.PI * 2]);
 const noise1 = (t, o) => (Math.sin(t * NZ[o][0] * 0.23 + NZ[o][1]) * 0.55
   + Math.sin(t * NZ[o + 1][0] * 0.51 + NZ[o + 1][1]) * 0.3
   + Math.sin(t * NZ[o + 2][0] * 1.13 + NZ[o + 2][1]) * 0.15);
@@ -637,14 +640,24 @@ function leaderAt(t) {
   const r = params.choreoRange * 0.5 * visFrac;
   _lp[0] = dims[0] * (0.5 + r * noise1(t, 0) * 1.1);
   _lp[1] = dims[1] * (0.5 + r * noise1(t * 1.17, 3) * 1.1);
-  _lp[2] = dims[2] * (0.5 + 0.4 * noise1(t * 0.83, 6));
+  // 깊이: 평소엔 가운데 근처에서 앞뒤로 흔들리다가, 가끔 카메라 쪽으로 크게 다가와 스쳐 지나감 (z가 클수록 카메라에 가까움)
+  const fly = THREE.MathUtils.smoothstep(noise1(t * 0.31, 18), 0.2, 0.8);
+  _lp[2] = dims[2] * Math.min(0.95, 0.5 + 0.2 * noise1(t * 0.83, 6) + 0.42 * params.choreoDepth * fly);
   // 수직 이동 줄이기: 실제 찌르레기 무리는 대부분 지면과 나란히 난다 (진행방향·중력 |V·G| ≈ 0.13)
   const vk = params.choreoVertical;
-  if (vk < 1) {
+  // 깊이(카메라 쪽으로 다가옴)는 그대로 두고, 세계 기준 높이만 줄이도록 화면 세로 위치로 보정
+  if (vk < 1 && Math.abs(_upC.y) > 0.3) {
     const dx = _lp[0] - dims[0] / 2, dy = _lp[1] - dims[1] / 2, dz = _lp[2] - dims[2] / 2;
-    const u = (dx * _upC.x + dy * _upC.y + dz * _upC.z) * (1 - vk);
-    _lp[0] -= _upC.x * u; _lp[1] -= _upC.y * u; _lp[2] -= _upC.z * u;
-    _lp[2] = Math.min(dims[2] * 0.9, Math.max(dims[2] * 0.1, _lp[2]));
+    const h = dx * _upC.x + dy * _upC.y + dz * _upC.z; // 지금 높이
+    const ny = (vk * h - _upC.x * dx - _upC.z * dz) / _upC.y; // 높이를 vk배로 만드는 세로 위치
+    _lp[1] = THREE.MathUtils.clamp(dims[1] / 2 + ny, dims[1] * 0.05, dims[1] * 0.95);
+  }
+  // 카메라에 가까울수록 화면에 보이는 폭이 좁아짐 → 그 깊이에서 보이는 범위 안으로 좌우·위아래를 줄여 화면 밖으로 빠지지 않게
+  const g = Math.min(1, 1 + (0.5 - _lp[2] / dims[2]) * depthK); // 그 깊이의 거리 / 기본 거리
+  const lim = 0.65 * visFrac * g;
+  for (let a = 0; a < 2; a++) {
+    const c = dims[a] / 2, o = (_lp[a] - c) * g;
+    _lp[a] = c + THREE.MathUtils.clamp(o, -lim * c, lim * c);
   }
   return _lp;
 }
@@ -657,7 +670,7 @@ function leaderBAt(t) {
   const a = params.choreoSplit * visFrac * 0.6;
   _lb[0] = _lp[0] + dims[0] * a * noise1(t * 0.61, 9);
   _lb[1] = _lp[1] + dims[1] * a * noise1(t * 0.73, 12);
-  _lb[2] = _lp[2] + dims[2] * 0.6 * a * noise1(t * 0.57, 15);
+  _lb[2] = _lp[2] + dims[2] * 0.25 * a * noise1(t * 0.57, 15);
   return _lb;
 }
 // 개체마다 두 리더 사이의 고정된 자리(0~1). 양 끝에 많이 몰리게(아크사인 분포) → 두 덩어리 + 가는 목
@@ -1833,6 +1846,7 @@ fC.add(params, 'choreoSpeed', 0, 4, 0.01).name('리더 속도');
 fC.add(params, 'choreoRange', 0, 1, 0.01).name('움직임 범위');
 fC.add(params, 'choreoTrail', 0, 15, 0.1).name('꼬리 길이 (늘어짐)');
 fC.add(params, 'choreoVertical', 0, 1, 0.01).name('위아래 이동 (0=수평 비행)');
+fC.add(params, 'choreoDepth', 0, 1, 0.01).name('카메라 쪽으로 다가옴');
 fC.add(params, 'choreoSplit', 0, 2, 0.01).name('펼침·갈라짐 (리더 2)');
 fC.add(params, 'choreoSwirl', 0, 2, 0.01).name('소용돌이');
 fC.add(params, 'choreoBreath', 0, 60, 1).name('모임·흩어짐 주기 (초, 0=끔)');
