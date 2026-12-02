@@ -1438,7 +1438,7 @@ function layerColor(layer, px) {
     const hsl = _col.getHSL({}, THREE.SRGBColorSpace);
     const mx = Math.max(R, G, Bl), sat = mx ? (mx - Math.min(R, G, Bl)) / mx : 0;
     const bin = sat < 0.18 ? 12 : Math.floor(hsl.h * 12) % 12;
-    const w = bin === 12 ? 0.35 : 0.3 + sat;
+    const w = 1; // 면적(픽셀 수) 그대로 → 가장 넓게 차지한 색이 1순위
     acc[bin * 4] += R * w; acc[bin * 4 + 1] += G * w; acc[bin * 4 + 2] += Bl * w; acc[bin * 4 + 3] += w;
   }
   const order = [...Array(B).keys()].sort((a, b) => acc[b * 4 + 3] - acc[a * 4 + 3]);
@@ -1472,9 +1472,8 @@ function trailFillColors() {
     const t = Math.round(aType.array[i]);
     let cr = 1, cg = 1, cb = 1;
     if (t >= 0) {
-      let k = 0, o = t * PAL * 4;
-      while (k < PAL - 1 && uTrail[i] > layerPal[o + k * 4 + 3]) k++;
-      o += k * 4; cr = layerPal[o]; cg = layerPal[o + 1]; cb = layerPal[o + 2];
+      const o = t * PAL * 4; // 텍스처에서 가장 비중이 높은 색 하나만 (팔레트 0번)
+      cr = layerPal[o]; cg = layerPal[o + 1]; cb = layerPal[o + 2];
     }
     for (let s = 0; s < TR; s++) { const o = (s * MAX + i) * 3; trCol[o] = cr; trCol[o + 1] = cg; trCol[o + 2] = cb; }
     neonOf(i, cr, cg, cb);
