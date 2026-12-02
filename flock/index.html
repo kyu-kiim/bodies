@@ -189,24 +189,25 @@ const material = new THREE.MeshStandardMaterial({
   color: 0xffffff, roughness: 1.0, metalness: 0.0, side: THREE.DoubleSide,
 });
 // 리더 개체: 색 고정 (조명·텍스처 없이 이 색 그대로)
-const LEADER_BODY = { value: new THREE.Color('#79fb0e') }, LEADER_IDX = { value: -1 };
+const LEADER_BODY = { value: new THREE.Color('#79fb0e') }, LEADER_IDX = { value: -1 }, LEADER_IDX2 = { value: -1 };
 material.onBeforeCompile = (shader) => {
   shader.uniforms.uTexArr = { value: texArray };
   shader.uniforms.uLeadCol = LEADER_BODY;
   shader.uniforms.uLeader = LEADER_IDX;
+  shader.uniforms.uLeader2 = LEADER_IDX2;
   shader.vertexShader = shader.vertexShader
     .replace('#include <common>', `#include <common>
       attribute float aSide;
       attribute float aAngle;
       attribute float aType;
-      uniform int uLeader;
+      uniform int uLeader, uLeader2;
       varying vec2 vSpreadUv;
       varying float vType;
       varying float vLead;`)
     .replace('#include <uv_vertex>', `#include <uv_vertex>
       vSpreadUv = uv;
       vType = aType;
-      vLead = gl_InstanceID == uLeader ? 1.0 : 0.0;`)
+      vLead = gl_InstanceID == uLeader || gl_InstanceID == uLeader2 ? 1.0 : 0.0;`)
     // 각 페이지는 접지선을 축으로 강체 회전 (휘거나 늘어나지 않음)
     .replace('#include <beginnormal_vertex>', `
       float cA = cos(aAngle), sA = sin(aAngle);
@@ -405,18 +406,20 @@ let explode = 0;
 const explodePos = [0, 0, 0];
 // 마우스는 군집에 영향을 주지 않음 — 목표점(mouse.*)은 카메라 손 인식만 갱신 (드래그/휠은 카메라 조작용)
 renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+// 손마다: 화면 위 손 위치(ndc) → 카메라를 향한 평면과의 교점 → 시뮬레이션 좌표 (H.tx, ty, tz)
 function updateMouse() {
   camera.getWorldDirection(_camDir);
   plane.setFromNormalAndCoplanarPoint(_camDir, controls.target);
-  raycaster.setFromCamera(ndc, camera);
-  if (raycaster.ray.intersectPlane(plane, _hit)) {
+  const k = 1 / worldPerPx();
+  for (const H of HANDS) {
+    raycaster.setFromCamera(H.ndc, camera);
+    if (!raycaster.ray.intersectPlane(plane, _hit)) continue;
     _hit.applyQuaternion(SIM_Q_INV); // world → 시뮬레이션 축
-    const k = 1 / worldPerPx();
     _hit.sub(_V3.copy(SIM_C).applyQuaternion(SIM_Q_INV)); // 공간 중심 기준
-    mouse.x = _hit.x * k + dims[0] / 2;
-    mouse.y = _hit.y * k + dims[1] / 2;
-    mouse.z = _hit.z * k + dims[2] / 2;
+    H.tx = _hit.x * k + dims[0] / 2; H.ty = _hit.y * k + dims[1] / 2; H.tz = _hit.z * k + dims[2] / 2;
   }
+  const H = handOnK(0) || !handOnK(1) ? HANDS[0] : HANDS[1];
+  mouse.x = H.tx; mouse.y = H.ty; mouse.z = H.tz;
 }
 
 // =====================================================================
@@ -456,6 +459,12 @@ const hand = {
   ringRadius: 14,        // 리더 원 반지름 (px)
   ring: true,            // 리더 바깥 테두리 원
 };
+// 손마다 상태 (최대 2개). 0번 = 왼손, 1번 = 오른손 (미디어파이프의 좌우 판별, 겹치면 가까운 쪽)
+const HTN = 96; // 리더 위치 기록 (약 1.6초)
+const mkHand = () => ({ active: false, lastSeen: -1e9, nx: 0, ny: 0, open: 0.5, openText: '-', leader: -1,
+  ndc: new THREE.Vector2(), tx: 0, ty: 0, tz: 0, HT: new Float64Array(HTN * 3), head: 0, fill: 0, lastLeader: -1 });
+const HANDS = [mkHand(), mkHand()];
+const handOnK = (k, now = performance.now()) => HANDS[k].active && now - HANDS[k].lastSeen < 500;
 let handLM = null, handVideo = null, handStream = null, handLastT = -1;
 const handCanvas = document.createElement('canvas');
 handCanvas.id = 'handPreview'; handCanvas.width = 192; handCanvas.height = 144;
@@ -480,7 +489,7 @@ async function startHand() {
       hand.status = 'MediaPipe 불러오는 중…';
       const { FilesetResolver, HandLandmarker } = await import(`${MP_URL}/vision_bundle.mjs`);
       const fs = await FilesetResolver.forVisionTasks(`${MP_URL}/wasm`);
-      const opts = (delegate) => ({ baseOptions: { modelAssetPath: MP_MODEL, delegate }, runningMode: 'VIDEO', numHands: 1,
+      const opts = (delegate) => ({ baseOptions: { modelAssetPath: MP_MODEL, delegate }, runningMode: 'VIDEO', numHands: 2,
         minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5 });
       try { handLM = await HandLandmarker.createFromOptions(fs, opts('GPU')); }
       catch { handLM = await HandLandmarker.createFromOptions(fs, opts('CPU')); }
@@ -497,13 +506,14 @@ async function startHand() {
 }
 function stopHand(keepStatus) {
   handStream?.getTracks().forEach((t) => t.stop());
-  handStream = null; handVideo = null; hand.active = false;
+  handStream = null; handVideo = null; hand.active = false; HANDS.forEach((H) => { H.active = false; });
   handCanvas.style.display = 'none';
   if (!keepStatus) hand.status = '꺼짐';
 }
 const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 // 랜드마크 21개 → 목표점·퍼짐 (외부 테스트에서도 직접 넣을 수 있게 분리)
-function applyHandLandmarks(lm, now = performance.now()) {
+function applyHandLandmarks(lm, now = performance.now(), slot = 0) {
+  const H = HANDS[slot];
   const ids = [0, 5, 9, 13, 17];
   const palm = { x: 0, y: 0 };
   for (const k of ids) { palm.x += lm[k].x / 5; palm.y += lm[k].y / 5; }
@@ -519,23 +529,32 @@ function applyHandLandmarks(lm, now = performance.now()) {
   // 카메라 영상은 좌우 반전(거울)
   const nx = THREE.MathUtils.clamp(-(tx * 2 - 1) * hand.reach, -1.05, 1.05);
   const ny = THREE.MathUtils.clamp(-(ty * 2 - 1) * hand.reach, -1.05, 1.05);
-  const k = hand.active ? 0.35 : 1;
-  hand.nx += (nx - hand.nx) * k; hand.ny += (ny - hand.ny) * k;
-  hand.open += (o - hand.open) * (hand.active ? 0.2 : 1);
+  const wasOn = handOnK(slot, now);
+  const k = wasOn ? 0.35 : 1;
+  H.nx += (nx - H.nx) * k; H.ny += (ny - H.ny) * k;
+  H.open += (o - H.open) * (wasOn ? 0.2 : 1);
+  H.active = true; H.lastSeen = now;
+  H.ndc.set(H.nx, H.ny);
+  const t = (v) => (v < 0.33 ? `모임 ${(v * 100) | 0}%` : v > 0.66 ? `퍼짐 ${(v * 100) | 0}%` : `${(v * 100) | 0}%`);
+  H.openText = t(H.open);
+  // 전체 상태 (표시·호환용)
   hand.active = true; hand.lastSeen = now;
-  hand.openText = hand.open < 0.33 ? `모임 (${(hand.open * 100) | 0}%)` : hand.open > 0.66 ? `퍼짐 (${(hand.open * 100) | 0}%)` : `${(hand.open * 100) | 0}%`;
-  // 마우스 대신 손이 조종
-  ndc.set(hand.nx, hand.ny);
-  mouse.over = true; mouse.moved = now;
+  const on = HANDS.filter((h, j) => j === slot || handOnK(j, now));
+  hand.open = on.reduce((a, h) => a + h.open, 0) / on.length;
+  hand.openText = on.length > 1 ? `왼 ${HANDS[0].openText} · 오 ${HANDS[1].openText}` : H.openText;
+  mouse.over = true; mouse.moved = now; // 군무 멈춤
 }
-function drawHandPreview(lm) {
+function drawHandPreview(lms) {
+  const lm = lms && lms.length ? lms : null;
   if (!hand.preview || !handVideo) return;
   const w = handCanvas.width, h = handCanvas.height;
   hctx.save(); hctx.translate(w, 0); hctx.scale(-1, 1);
   hctx.drawImage(handVideo, 0, 0, w, h);
   if (lm) {
-    hctx.fillStyle = '#7cf';
-    for (const p of lm) { hctx.beginPath(); hctx.arc(p.x * w, p.y * h, 2, 0, TAU); hctx.fill(); }
+    lm.forEach((one, j) => {
+      hctx.fillStyle = j ? '#fc7' : '#7cf';
+      for (const p of one) { hctx.beginPath(); hctx.arc(p.x * w, p.y * h, 2, 0, TAU); hctx.fill(); }
+    });
   }
   hctx.restore();
   hctx.fillStyle = 'rgba(0,0,0,.55)'; hctx.fillRect(0, h - 18, w, 18);
@@ -548,12 +567,24 @@ function updateHand() {
   handLastT = handVideo.currentTime;
   const now = performance.now();
   const res = handLM.detectForVideo(handVideo, now);
-  const lm = res.landmarks && res.landmarks[0];
-  if (lm) { applyHandLandmarks(lm, now); hand.status = '인식 중'; }
-  else if (now - hand.lastSeen > 400) { hand.active = false; hand.status = '손을 보여주세요'; }
-  drawHandPreview(lm);
+  const lms = res.landmarks || [];
+  // 손마다 칸 정하기: 왼손 → 0, 오른손 → 1. 둘이 같은 쪽으로 판별되면 직전 위치에 가까운 칸으로
+  const want = lms.map((lm, j) => {
+    const lab = res.handednesses?.[j]?.[0]?.categoryName ?? res.handedness?.[j]?.[0]?.categoryName;
+    return lab === 'Right' ? 1 : 0;
+  });
+  if (lms.length === 2 && want[0] === want[1]) {
+    const c = (lm) => ({ x: -(lm[9].x * 2 - 1), y: -(lm[9].y * 2 - 1) });
+    const a = c(lms[0]), d = (H) => Math.hypot(a.x - H.nx, a.y - H.ny);
+    want[0] = d(HANDS[0]) <= d(HANDS[1]) ? 0 : 1; want[1] = 1 - want[0];
+  }
+  lms.forEach((lm, j) => applyHandLandmarks(lm, now, want[j]));
+  for (const H of HANDS) if (now - H.lastSeen > 400) H.active = false;
+  if (!HANDS.some((H) => H.active)) hand.active = false;
+  hand.status = lms.length ? `인식 중 (손 ${lms.length}개)` : '손을 보여주세요';
+  drawHandPreview(lms);
 }
-const handIsActive = () => hand.active && performance.now() - hand.lastSeen < 500;
+const handIsActive = () => handOnK(0) || handOnK(1);
 
 // ---- 시뮬레이션 한 프레임 (원본 Flock.update 순서) ----
 const TAU = Math.PI * 2;
@@ -673,9 +704,7 @@ const hPh = Float32Array.from({ length: MAX }, () => Math.random() * TAU);
 const hF2 = Float32Array.from({ length: MAX }, () => 0.3 + Math.random() * 0.9);
 const hPh2 = Float32Array.from({ length: MAX }, () => Math.random() * TAU);
 const hEngA = new Float32Array(MAX);
-const HTN = 96; // 리더 위치 기록 (약 1.6초)
-const HT = new Float64Array(HTN * 3);
-let hHead = 0, hFill = 0;
+const hGrp = new Int8Array(MAX).fill(-1); // 어느 리더(손)를 따르는지
 const lag = Float32Array.from({ length: MAX }, () => Math.random() ** 1.5); // 대부분 앞쪽, 일부가 꼬리
 function updateChoreo(dt) {
   const c = choreo;
@@ -749,7 +778,7 @@ function stepBoids(delta) {
     // 최대 속도
     {
       const s2 = vx * vx + vy * vy + vz * vz;
-      const ms = i === hand.leader ? maxSpeed * 1.7 : maxSpeed; // 리더는 손을 따라잡도록 조금 더 빠르게
+      const ms = i === HANDS[0].leader || i === HANDS[1].leader ? maxSpeed * 1.7 : maxSpeed; // 리더는 손을 따라잡도록 조금 더 빠르게
       if (s2 > ms * ms) { const k = ms / Math.sqrt(s2); vx *= k; vy *= k; vz *= k; }
     }
     V[i3] = vx; V[i3 + 1] = vy; V[i3 + 2] = vz;
@@ -776,29 +805,39 @@ function stepBoids(delta) {
   const s = params.vision, sqVis = s * s;
   const accuracy = params.accuracyPower >= 10 ? 0 : 2 ** params.accuracyPower;
   const mouseForce = Math.max((maxSpeed * maxForce * (alignment + cohesion + separation + 1)) / 16, 0);
-  const handOn = handIsActive();
-  // 손끝 퍼짐 → 군체의 모임/퍼짐: 응집은 주먹일수록 강하게, 분리 거리는 편 손일수록 넓게
-  const g = handOn ? hand.open : 0.5;
+  const now = performance.now();
+  const on0 = handOnK(0, now), on1 = handOnK(1, now), handOn = on0 || on1;
+  // 손끝 퍼짐 → 군체의 모임/퍼짐: 응집은 주먹일수록 강하게, 분리 거리는 편 손일수록 넓게 (두 손이면 평균)
+  const g = handOn ? (on0 && on1 ? (HANDS[0].open + HANDS[1].open) / 2 : HANDS[on0 ? 0 : 1].open) : 0.5;
   const cohMul = handOn ? THREE.MathUtils.lerp(1.6, 0.4, g) : 1;
   const sepMul = handOn ? THREE.MathUtils.lerp(0.75, 1.9, g) : 1;
-  const handR = handOn ? THREE.MathUtils.lerp(hand.gatherR, hand.spreadR, g) * Math.min(dims[0], dims[1]) : 0;
-  if (handOn) {
-    // 손이 나타나면 손에 가장 가까운 개체 하나가 리더가 됨 (손이 있는 동안 유지)
-    if (hand.leader < 0 || hand.leader >= n) {
+  const minD = Math.min(dims[0], dims[1]);
+  const handRK = [0, 0];
+  for (let k = 0; k < 2; k++) {
+    const H = HANDS[k];
+    if (!(k ? on1 : on0)) { H.fill = 0; H.leader = -1; continue; }
+    handRK[k] = THREE.MathUtils.lerp(hand.gatherR, hand.spreadR, H.open) * minD;
+    // 손이 나타나면 그 손에 가장 가까운 개체 하나가 리더 (다른 손의 리더는 제외, 손이 있는 동안 유지)
+    if (H.leader < 0 || H.leader >= n) {
+      const other = HANDS[1 - k].leader;
       let best = 0, bd = Infinity;
       for (let i = 0; i < n; i++) {
-        const d = (P[i * 3] - mouse.x) ** 2 + (P[i * 3 + 1] - mouse.y) ** 2 + (P[i * 3 + 2] - mouse.z) ** 2;
+        if (i === other) continue;
+        const d = (P[i * 3] - H.tx) ** 2 + (P[i * 3 + 1] - H.ty) ** 2 + (P[i * 3 + 2] - H.tz) ** 2;
         if (d < bd) { bd = d; best = i; }
       }
-      hand.leader = best;
+      H.leader = best;
     }
-    // 다른 개체들은 손이 아니라 리더를 따라감 → 리더 위치를 기록
-    const L3 = hand.leader * 3, lx = P[L3], ly = P[L3 + 1], lz = P[L3 + 2];
-    hHead = (hHead + 1) % HTN; HT[hHead * 3] = lx; HT[hHead * 3 + 1] = ly; HT[hHead * 3 + 2] = lz;
-    if (hFill === 0) for (let k = 0; k < HTN; k++) { HT[k * 3] = lx; HT[k * 3 + 1] = ly; HT[k * 3 + 2] = lz; }
-    hFill = Math.min(HTN, hFill + 1);
-  } else { hFill = 0; hand.leader = -1; }
-  const hRnd = hand.randomness, hMaxLag = Math.min(HTN - 1, hFill - 1);
+    // 따르는 개체들은 손이 아니라 리더를 따라감 → 리더 위치를 기록
+    const L3 = H.leader * 3, lx = P[L3], ly = P[L3 + 1], lz = P[L3 + 2];
+    H.head = (H.head + 1) % HTN; H.HT[H.head * 3] = lx; H.HT[H.head * 3 + 1] = ly; H.HT[H.head * 3 + 2] = lz;
+    if (H.fill === 0) for (let q = 0; q < HTN; q++) { H.HT[q * 3] = lx; H.HT[q * 3 + 1] = ly; H.HT[q * 3 + 2] = lz; }
+    H.fill = Math.min(HTN, H.fill + 1);
+  }
+  hand.leader = HANDS[on0 ? 0 : 1].leader;
+  const both = on0 && on1;
+  const LA = HANDS[0].leader * 3, LB = HANDS[1].leader * 3;
+  const hRnd = hand.randomness;
   const cw = choreo.w * params.choreoStrength * choreo.pull, sw = choreo.swirl;
   if (params.model === 'murmur' && params.choreoSplit > 0 && cw > 0.001) buildSheet();
   const candS = new Int32Array(27), candE = new Int32Array(27);
@@ -952,20 +991,32 @@ function stepBoids(delta) {
 
     // ---------- 손: 목표점 주위의 반경 handR로 모이거나 퍼짐 ----------
     // 반경 밖이면 안으로 당기고, 안쪽이면 밖으로 밀어냄 → 주먹 = 손 주위 작은 덩어리, 편 손 = 넓게 퍼진 구름
-    if (handOn && i === hand.leader) {
-      // 리더: 무리의 힘은 버리고 손(목표점)을 곧장 따라감
-      steerTo(mouse.x - px, mouse.y - py, mouse.z - pz, vx, vy, vz, maxSpeed * 1.7, maxForce * 3);
+    const leadK = i === HANDS[0].leader && on0 ? 0 : i === HANDS[1].leader && on1 ? 1 : -1;
+    if (leadK >= 0) {
+      // 리더: 무리의 힘은 버리고 자기 손(목표점)을 곧장 따라감
+      const H = HANDS[leadK];
+      steerTo(H.tx - px, H.ty - py, H.tz - pz, vx, vy, vz, maxSpeed * 1.7, maxForce * 3);
       const w = 2 * Math.max(hand.follow, 0.2);
       accx = _st[0] * w; accy = _st[1] * w; accz = _st[2] * w;
-      hEngA[i] = 0;
+      hEngA[i] = 0; hGrp[i] = leadK;
     } else if (handOn) {
-      // 개체마다: 리더의 조금 지난 위치(지연) + 손 주위 자기 자리(반경 handR 안) 를 향해, 제각각의 힘·몰입도로
-      const lagF = Math.round(hLag[i] * hRnd * hMaxLag), o = ((hHead - lagF + HTN) % HTN) * 3;
+      // 어느 리더를 따를지: 손이 둘이면 더 가까운 리더 (조금 더 가까워졌다고 바로 바꾸지 않게 여유를 둠)
+      let k = on0 ? 0 : 1;
+      if (both) {
+        const dA = (P[LA] - px) ** 2 + (P[LA + 1] - py) ** 2 + (P[LA + 2] - pz) ** 2;
+        const dB = (P[LB] - px) ** 2 + (P[LB + 1] - py) ** 2 + (P[LB + 2] - pz) ** 2;
+        const cur = hGrp[i];
+        k = cur === 0 ? (dB < dA * 0.6 ? 1 : 0) : cur === 1 ? (dA < dB * 0.6 ? 0 : 1) : (dA <= dB ? 0 : 1);
+      }
+      hGrp[i] = k;
+      const H = HANDS[k], HT = H.HT, handR = handRK[k];
+      // 개체마다: 리더의 조금 지난 위치(지연) + 리더 주위 자기 자리(반경 handR 안) 를 향해, 제각각의 힘·몰입도로
+      const lagF = Math.round(hLag[i] * hRnd * Math.min(HTN - 1, H.fill - 1)), o = ((H.head - lagF + HTN) % HTN) * 3;
       const rr = handR * THREE.MathUtils.lerp(0.55, hRad[i] * (0.65 + 0.35 * Math.sin(simT * hF2[i] + hPh2[i])), hRnd);
       const tx = HT[o] + hDir[i3] * rr - px, ty = HT[o + 1] + hDir[i3 + 1] * rr - py, tz = HT[o + 2] + hDir[i3 + 2] * rr - pz;
       const tl = Math.hypot(tx, ty, tz) || 1;
       const e = Math.min(1, tl / Math.max(handR * 0.35, 25));
-      // 몰입도: 대부분은 손을 따르지만 가끔씩 손을 놓치고 무리를 따라 흘러갔다가 돌아옴
+      // 몰입도: 대부분은 리더를 따르지만 가끔씩 놓치고 무리를 따라 흘러갔다가 돌아옴
       const sw2 = Math.sin(simT * hF[i] + hPh[i]);
       const eng = THREE.MathUtils.lerp(1, 0.12 + 0.88 * (sw2 > -0.35 ? 1 : 0.5 + 0.5 * Math.cos((sw2 + 0.35) * 4.8)), hRnd);
       steerTo(tx, ty, tz, vx, vy, vz, maxSpeed, maxForce);
@@ -973,7 +1024,7 @@ function stepBoids(delta) {
       const w = hand.follow * wf * e;
       accx += _st[0] * w; accy += _st[1] * w; accz += _st[2] * w;
       hEngA[i] = Math.min(1, wf); // 리더에게 얼마나 영향받는 중인지 (연결선 표시용)
-    } else hEngA[i] = 0;
+    } else { hEngA[i] = 0; hGrp[i] = -1; }
     // ---------- 군무: 리더를 향해 + 리더 주위를 돎 ----------
     if (cw > 0.001 && murmur && params.choreoSplit > 0) {
       // 머머레이션: 개체마다 '움직이는 면' 위의 자기 자리(꼬리 위치 × 두 리더 사이 위치)를 스프링처럼 따라감.
@@ -1297,7 +1348,7 @@ function trailCommit() {
 //  - 무리 4개: 0번 중심 = 리더, 1–3번 중심 = 리더 근처 개체(부리더). 중심 → 구성원, 구성원 → 다음 구성원
 //  - 연결은 몇 초마다 바뀌며 서서히 나타났다 사라짐, 너무 멀어지면 끊어짐
 // =====================================================================
-const LKC = 1, LKP = 40, LKN = LKC * LKP, LKS = LKN * 2;
+const LKC = 2, LKP = 40, LKN = LKC * LKP, LKS = LKN * 2;
 const lkBoid = new Int32Array(LKN).fill(-1), lkLife = new Float32Array(LKN), lkDur = new Float32Array(LKN).fill(1);
 const lkHub = new Int32Array(LKC).fill(-1), lkHubLife = new Float32Array(LKC), lkHubDur = new Float32Array(LKC).fill(1);
 // 선분 하나 = 화면 공간에서 폭을 가진 사각형 (WebGL 선은 1px 고정이라)
@@ -1372,24 +1423,21 @@ function lkPick(px, py, pz, tries, exclude, targetD) {
   return best < 0 ? 0 : best;
 }
 const lkEnv = (life, dur) => { const u = Math.min(1, Math.max(0, life / dur)); return Math.sin(Math.PI * u) ** 0.6; };
-// 리더(손에 가장 가까운 개체) → 리더에게 영향받는 개체들. 영향이 강할수록 진하게, 놓치면 사라짐
+// 리더마다(손마다) → 그 리더에게 영향받는 개체들. 영향이 강할수록 진하게, 놓치면 사라짐
+const lkOp = new Float32Array(LKC);
 function updateLinks(dt) {
-  const want = hand.links && handIsActive() && hand.leader >= 0 ? 1 : 0;
+  const now = performance.now();
+  const want = hand.links && handIsActive() ? 1 : 0;
   links.op += (want - links.op) * Math.min(1, dt * (want ? 2.5 : 0.9));
   if (!links.live) {
-    if (!want) { lkLines.visible = false; ring.visible = false; return; }
+    if (!want) { lkLines.visible = false; rings.forEach((r) => (r.visible = false)); return; }
     links.live = true;
-    lkBoid.fill(-1);
-  } else if (!want && links.op < 0.003) { links.live = false; lkLines.visible = false; ring.visible = false; links.op = 0; return; }
+    lkBoid.fill(-1); lkOp.fill(0);
+  } else if (!want && links.op < 0.003) { links.live = false; lkLines.visible = false; rings.forEach((r) => (r.visible = false)); links.op = 0; return; }
   const n = params.count;
   _col.set(hand.leaderColor); leaderRGB[0] = _col.r; leaderRGB[1] = _col.g; leaderRGB[2] = _col.b;
-  // 손이 사라져 서서히 꺼지는 동안에는 마지막 리더 자리를 유지
-  if (hand.leader >= 0 && hand.leader < n) { links.lastLeader = hand.leader; }
-  const L = links.lastLeader ?? 0;
-  boidW(L, _lw, 0);
   const maxL = worldPerPx() * Math.min(dims[0], dims[1]) * 0.45;
   const fall = (d) => 1 - THREE.MathUtils.smoothstep(d, maxL, maxL * 1.3);
-  const op = links.op * hand.linkOpacity;
   let q = 0;
   const seg = (ax, ay, az, aa, bx, by, bz, ab) => {
     for (let k = 0; k < 4; k++) {
@@ -1401,39 +1449,56 @@ function updateLinks(dt) {
     }
     q++;
   };
-  const hx = _lw[0], hy = _lw[1], hz = _lw[2];
-  for (let m = 0; m < LKN; m++) {
-    lkLife[m] += dt;
-    if (lkBoid[m] < 0 || lkBoid[m] >= n || lkLife[m] >= lkDur[m]) {
-      // 리더에게 영향받는 중인 개체 가운데, 가까운 것·먼 것이 섞이도록
-      const target = maxL * 0.85 * (0.1 + 0.9 * Math.random() ** 0.7);
-      let best = -1, bd = Infinity;
-      for (let t = 0; t < 48; t++) {
-        const c = (Math.random() * n) | 0;
-        if (c === L || hEngA[c] < 0.5) continue;
-        boidW(c, _bp, 0);
-        const d = Math.abs(Math.hypot(_bp[0] - hx, _bp[1] - hy, _bp[2] - hz) - target);
-        if (d < bd) { bd = d; best = c; }
-      }
-      lkBoid[m] = best < 0 ? (L + 1) % n : best;
-      lkDur[m] = 1.5 + Math.random() * 3.5;
-      lkLife[m] = links.op < 0.05 ? Math.random() * lkDur[m] : 0;
+  for (let c = 0; c < LKC; c++) {
+    const H = HANDS[c], on = handOnK(c, now) && H.leader >= 0;
+    // 손마다 따로 나타났다 사라짐. 손이 사라져 꺼지는 동안에는 마지막 리더 자리를 유지
+    lkOp[c] += ((on ? 1 : 0) - lkOp[c]) * Math.min(1, dt * (on ? 2.5 : 0.9));
+    if (on) H.lastLeader = H.leader;
+    if (!on && lkOp[c] < 0.003) { lkOp[c] = 0; H.lastLeader = -1; }
+    const L = H.lastLeader;
+    if (L < 0 || L >= n) {
+      for (let k = 0; k < LKP; k++) { seg(0, 0, 0, 0, 0, 0, 0, 0); lkBoid[c * LKP + k] = -1; }
+      rings[c].visible = false;
+      continue;
     }
-    const i = lkBoid[m];
-    boidW(i, _bp, 0);
-    const d = Math.hypot(_bp[0] - hx, _bp[1] - hy, _bp[2] - hz);
-    lkInf[m] += (hEngA[i] - lkInf[m]) * Math.min(1, dt * 4);
-    const a = lkEnv(lkLife[m], lkDur[m]) * fall(d) * THREE.MathUtils.smoothstep(lkInf[m], 0.3, 0.8) * op;
-    seg(hx, hy, hz, a, _bp[0], _bp[1], _bp[2], a);
+    boidW(L, _lw, 0);
+    const hx = _lw[0], hy = _lw[1], hz = _lw[2];
+    const op = links.op * lkOp[c] * hand.linkOpacity;
+    for (let k = 0; k < LKP; k++) {
+      const m = c * LKP + k;
+      lkLife[m] += dt;
+      if (lkBoid[m] < 0 || lkBoid[m] >= n || lkLife[m] >= lkDur[m]) {
+        // 이 리더에게 영향받는 중인 개체 가운데, 가까운 것·먼 것이 섞이도록
+        const target = maxL * 0.85 * (0.1 + 0.9 * Math.random() ** 0.7);
+        let best = -1, bd = Infinity;
+        for (let t = 0; t < 48; t++) {
+          const cand = (Math.random() * n) | 0;
+          if (cand === L || hGrp[cand] !== c || hEngA[cand] < 0.5) continue;
+          boidW(cand, _bp, 0);
+          const d = Math.abs(Math.hypot(_bp[0] - hx, _bp[1] - hy, _bp[2] - hz) - target);
+          if (d < bd) { bd = d; best = cand; }
+        }
+        lkBoid[m] = best < 0 ? (L + 1) % n : best;
+        lkDur[m] = 1.5 + Math.random() * 3.5;
+        lkLife[m] = lkOp[c] < 0.05 ? Math.random() * lkDur[m] : 0;
+        lkInf[m] = 0;
+      }
+      const i = lkBoid[m];
+      boidW(i, _bp, 0);
+      const d = Math.hypot(_bp[0] - hx, _bp[1] - hy, _bp[2] - hz);
+      const inf = hGrp[i] === c ? hEngA[i] : 0; // 다른 리더로 넘어가면 선이 사라짐
+      lkInf[m] += (inf - lkInf[m]) * Math.min(1, dt * 4);
+      const a = lkEnv(lkLife[m], lkDur[m]) * fall(d) * THREE.MathUtils.smoothstep(lkInf[m], 0.3, 0.8) * op;
+      seg(hx, hy, hz, a, _bp[0], _bp[1], _bp[2], a);
+    }
+    updateRing(dt, c, L, links.op * lkOp[c]);
   }
-  for (; q < LKS; ) seg(0, 0, 0, 0, 0, 0, 0, 0); // 남는 선분은 투명
   for (const k in lkAttrs) lkAttrs[k].needsUpdate = true;
   renderer.getDrawingBufferSize(lkMat.uniforms.uRes.value).multiplyScalar(0.5);
   const pr = renderer.getPixelRatio();
   lkMat.uniforms.uCore.value = 0.5 * hand.linkWidth * pr;
   lkMat.uniforms.uW.value = 0.5 * hand.linkWidth * pr + 1; // 띠 반폭 (+1px 가장자리 부드럽게)
   lkLines.visible = true;
-  updateRing(dt, L);
 }
 const lkInf = new Float32Array(LKN);
 // ---- 리더 바깥 테두리 원: 화면을 향한 네온 고리. 반지름 = 손 모양 (주먹 작게, 편 손 크게) + 호흡 ----
@@ -1466,13 +1531,18 @@ const ringMat = new THREE.ShaderMaterial({
       #include <colorspace_fragment>
     }`,
 });
-const ring = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), ringMat);
-ring.frustumCulled = false; ring.visible = false; ring.renderOrder = 3;
-scene.add(ring);
+const ringGeo = new THREE.PlaneGeometry(2, 2);
+const rings = [0, 1].map(() => {
+  const r = new THREE.Mesh(ringGeo, ringMat.clone()); // 리더마다 원 하나 (화살표 방향은 따로)
+  r.frustumCulled = false; r.visible = false; r.renderOrder = 3;
+  scene.add(r);
+  return r;
+});
 const _rp = new THREE.Vector3(), _rq = new THREE.Vector3();
-function updateRing(dt, L) {
-  ring.visible = hand.ring;
-  if (!hand.ring) return;
+function updateRing(dt, c, L, op) {
+  const ring = rings[c], U = ring.material.uniforms;
+  ring.visible = hand.ring && op > 0.003;
+  if (!ring.visible) return;
   ring.position.set(_lw[0], _lw[1], _lw[2]);
   // 화살표 방향 = 리더의 (부드러운) 진행 방향을 화면에 투영
   const M = SIM_M, o = L * 3, sx = SV[o], sy = SV[o + 1], sz = SV[o + 2];
@@ -1480,21 +1550,21 @@ function updateRing(dt, L) {
   if (len > 1e-4) {
     _rq.set(M[0] * sx + M[3] * sy + M[6] * sz, M[1] * sx + M[4] * sy + M[7] * sz, M[2] * sx + M[5] * sy + M[8] * sz).multiplyScalar(worldPerPx() * 5 / len);
     _rp.copy(ring.position).project(camera); _rq.add(ring.position).project(camera);
-    const res = ringMat.uniforms.uRes.value;
+    const res = U.uRes.value;
     const dx = (_rq.x - _rp.x) * res.x, dy = (_rq.y - _rp.y) * res.y, dl = Math.hypot(dx, dy);
     if (dl > 1e-3) {
-      const D = ringMat.uniforms.uDir.value, k = Math.min(1, dt * 10);
+      const D = U.uDir.value, k = Math.min(1, dt * 10);
       D.x += (dx / dl - D.x) * k; D.y += (dy / dl - D.y) * k; D.normalize();
     }
     // 화면 쪽으로 곧장 날아올 때(투영 길이가 짧을 때)는 화살표를 옅게
-    ringMat.uniforms.uArrow.value = THREE.MathUtils.smoothstep(dl, 1, 4);
+    U.uArrow.value = THREE.MathUtils.smoothstep(dl, 1, 4);
   }
   const pr = renderer.getPixelRatio();
-  renderer.getDrawingBufferSize(ringMat.uniforms.uRes.value).multiplyScalar(0.5);
-  ringMat.uniforms.uR.value = hand.ringRadius * pr;
-  ringMat.uniforms.uLw.value = 0.75 * pr;
-  ringMat.uniforms.uCol.value.set(hand.leaderColor);
-  ringMat.uniforms.uOp.value = links.op;
+  renderer.getDrawingBufferSize(U.uRes.value).multiplyScalar(0.5);
+  U.uR.value = hand.ringRadius * pr;
+  U.uLw.value = 0.75 * pr;
+  U.uCol.value.set(hand.leaderColor);
+  U.uOp.value = op;
 }
 // 텍스처 색 → 선 색: 이미지의 주요 색(색상 칸 12개 + 무채색 1칸)을 최대 3개 뽑아 팔레트로.
 // 개체마다 팔레트 중 하나 (면적 비율대로) → 두 색 이미지면 두 색 선이 섞여 나옴
@@ -1543,7 +1613,7 @@ function neonOf(i, r, g, b) {
   NEON[i * 3] = _col.r; NEON[i * 3 + 1] = _col.g; NEON[i * 3 + 2] = _col.b;
 }
 // 리더의 흔적도 리더 색으로 (리더가 바뀌면 이전 리더는 원래 색으로)
-let _trLeadColored = -1;
+let _trLeadColored = [-1, -1];
 function trailPaint(i, r, g, b) {
   for (let s = 0; s < TR; s++) { const o = (s * MAX + i) * 3; trCol[o] = r; trCol[o + 1] = g; trCol[o + 2] = b; }
   trColAttr.needsUpdate = true;
@@ -1553,12 +1623,16 @@ function boidTrailRGB(i) {
   if (t < 0) return [1, 1, 1];
   const o = t * PAL * 4; return [layerPal[o], layerPal[o + 1], layerPal[o + 2]];
 }
+// 리더들의 흔적은 리더 색으로 (리더가 바뀌면 이전 리더는 원래 색으로)
 function trailLeaderColor() {
-  const L = hand.leader;
-  if (L === _trLeadColored) return;
-  if (_trLeadColored >= 0) trailPaint(_trLeadColored, ...boidTrailRGB(_trLeadColored));
-  if (L >= 0) { const c = LEADER_BODY.value; trailPaint(L, c.r, c.g, c.b); }
-  _trLeadColored = L;
+  const now = [0, 1].map((k) => (handOnK(k) ? HANDS[k].leader : -1));
+  for (let k = 0; k < 2; k++) {
+    const old = _trLeadColored[k];
+    if (old >= 0 && !now.includes(old)) trailPaint(old, ...boidTrailRGB(old));
+  }
+  const c = LEADER_BODY.value;
+  for (let k = 0; k < 2; k++) if (now[k] >= 0 && !_trLeadColored.includes(now[k])) trailPaint(now[k], c.r, c.g, c.b);
+  _trLeadColored = now;
 }
 function trailFillColors() {
   for (let i = 0; i < MAX; i++) {
@@ -1572,7 +1646,7 @@ function trailFillColors() {
     neonOf(i, cr, cg, cb);
   }
   trColAttr.needsUpdate = true;
-  _trLeadColored = -1; // 리더 흔적 색을 다시 칠하도록
+  _trLeadColored = [-1, -1]; // 리더 흔적 색을 다시 칠하도록
 }
 
 // =====================================================================
@@ -1892,12 +1966,13 @@ function frame(dt) {
   trailUpdate(dt);
   const t1 = PROF ? performance.now() : 0;
   updateInstances(dt);
-  LEADER_IDX.value = hand.leader < params.count ? hand.leader : -1;
+  const lv = (k) => (handOnK(k) && HANDS[k].leader < params.count ? HANDS[k].leader : -1);
+  LEADER_IDX.value = lv(0); LEADER_IDX2.value = lv(1);
   updateLinks(dt);
   if (PROF) { prof.sim += t1 - t0; prof.inst += performance.now() - t1; prof.n++; }
 }
 if (location.search.includes('debug')) window.__flock = {
-  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, applyHandLandmarks, trail, trLines, layerRGB, links, lkLines,
+  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, HANDS, hGrp, applyHandLandmarks, trail, trLines, layerRGB, links, lkLines,
   // 검증용: 고정 dt로 n프레임 진행
   step(n, dt = 1 / 60) { for (let k = 0; k < n; k++) frame(dt); },
 };
