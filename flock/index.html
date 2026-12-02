@@ -429,6 +429,7 @@ const hand = {
   gatherR: 0.06,         // 주먹일 때 모이는 반경 (화면 대비)
   spreadR: 0.5,          // 편 손일 때 퍼지는 반경
   preview: true,
+  leader: -1,            // 손에 가장 가까운 개체 하나 = 리더 (손이 사라지면 −1)
   randomness: 1,         // 리더(손)와의 상호작용을 개체마다 얼마나 제각각으로 (0 = 모두 똑같이)
   trail: true,           // 손이 조종하는 동안 개체 뒤에 텍스처 색 선
   trailSeconds: 2.5,     // 선의 길이 (초)
@@ -660,7 +661,8 @@ const hF = Float32Array.from({ length: MAX }, () => 0.15 + Math.random() * 0.5);
 const hPh = Float32Array.from({ length: MAX }, () => Math.random() * TAU);
 const hF2 = Float32Array.from({ length: MAX }, () => 0.3 + Math.random() * 0.9);
 const hPh2 = Float32Array.from({ length: MAX }, () => Math.random() * TAU);
-const HTN = 96; // 손 목표점 기록 (약 1.6초)
+const hEngA = new Float32Array(MAX);
+const HTN = 96; // 리더 위치 기록 (약 1.6초)
 const HT = new Float64Array(HTN * 3);
 let hHead = 0, hFill = 0;
 const lag = Float32Array.from({ length: MAX }, () => Math.random() ** 1.5); // 대부분 앞쪽, 일부가 꼬리
@@ -736,7 +738,8 @@ function stepBoids(delta) {
     // 최대 속도
     {
       const s2 = vx * vx + vy * vy + vz * vz;
-      if (s2 > maxSpeed * maxSpeed) { const k = maxSpeed / Math.sqrt(s2); vx *= k; vy *= k; vz *= k; }
+      const ms = i === hand.leader ? maxSpeed * 1.7 : maxSpeed; // 리더는 손을 따라잡도록 조금 더 빠르게
+      if (s2 > ms * ms) { const k = ms / Math.sqrt(s2); vx *= k; vy *= k; vz *= k; }
     }
     V[i3] = vx; V[i3 + 1] = vy; V[i3 + 2] = vz;
     let x = P[i3] + vx * delta, y = P[i3 + 1] + vy * delta, z = P[i3 + 2] + vz * delta;
@@ -769,10 +772,21 @@ function stepBoids(delta) {
   const sepMul = handOn ? THREE.MathUtils.lerp(0.75, 1.9, g) : 1;
   const handR = handOn ? THREE.MathUtils.lerp(hand.gatherR, hand.spreadR, g) * Math.min(dims[0], dims[1]) : 0;
   if (handOn) {
-    hHead = (hHead + 1) % HTN; HT[hHead * 3] = mouse.x; HT[hHead * 3 + 1] = mouse.y; HT[hHead * 3 + 2] = mouse.z;
-    if (hFill === 0) for (let k = 0; k < HTN; k++) { HT[k * 3] = mouse.x; HT[k * 3 + 1] = mouse.y; HT[k * 3 + 2] = mouse.z; }
+    // 손이 나타나면 손에 가장 가까운 개체 하나가 리더가 됨 (손이 있는 동안 유지)
+    if (hand.leader < 0 || hand.leader >= n) {
+      let best = 0, bd = Infinity;
+      for (let i = 0; i < n; i++) {
+        const d = (P[i * 3] - mouse.x) ** 2 + (P[i * 3 + 1] - mouse.y) ** 2 + (P[i * 3 + 2] - mouse.z) ** 2;
+        if (d < bd) { bd = d; best = i; }
+      }
+      hand.leader = best;
+    }
+    // 다른 개체들은 손이 아니라 리더를 따라감 → 리더 위치를 기록
+    const L3 = hand.leader * 3, lx = P[L3], ly = P[L3 + 1], lz = P[L3 + 2];
+    hHead = (hHead + 1) % HTN; HT[hHead * 3] = lx; HT[hHead * 3 + 1] = ly; HT[hHead * 3 + 2] = lz;
+    if (hFill === 0) for (let k = 0; k < HTN; k++) { HT[k * 3] = lx; HT[k * 3 + 1] = ly; HT[k * 3 + 2] = lz; }
     hFill = Math.min(HTN, hFill + 1);
-  } else hFill = 0;
+  } else { hFill = 0; hand.leader = -1; }
   const hRnd = hand.randomness, hMaxLag = Math.min(HTN - 1, hFill - 1);
   const cw = choreo.w * params.choreoStrength * choreo.pull, sw = choreo.swirl;
   if (params.model === 'murmur' && params.choreoSplit > 0 && cw > 0.001) buildSheet();
@@ -927,8 +941,14 @@ function stepBoids(delta) {
 
     // ---------- 손: 목표점 주위의 반경 handR로 모이거나 퍼짐 ----------
     // 반경 밖이면 안으로 당기고, 안쪽이면 밖으로 밀어냄 → 주먹 = 손 주위 작은 덩어리, 편 손 = 넓게 퍼진 구름
-    if (handOn) {
-      // 개체마다: 손의 조금 지난 위치(지연) + 손 주위 자기 자리(반경 handR 안) 를 향해, 제각각의 힘·몰입도로
+    if (handOn && i === hand.leader) {
+      // 리더: 무리의 힘은 버리고 손(목표점)을 곧장 따라감
+      steerTo(mouse.x - px, mouse.y - py, mouse.z - pz, vx, vy, vz, maxSpeed * 1.7, maxForce * 3);
+      const w = 2 * Math.max(hand.follow, 0.2);
+      accx = _st[0] * w; accy = _st[1] * w; accz = _st[2] * w;
+      hEngA[i] = 0;
+    } else if (handOn) {
+      // 개체마다: 리더의 조금 지난 위치(지연) + 손 주위 자기 자리(반경 handR 안) 를 향해, 제각각의 힘·몰입도로
       const lagF = Math.round(hLag[i] * hRnd * hMaxLag), o = ((hHead - lagF + HTN) % HTN) * 3;
       const rr = handR * THREE.MathUtils.lerp(0.55, hRad[i] * (0.65 + 0.35 * Math.sin(simT * hF2[i] + hPh2[i])), hRnd);
       const tx = HT[o] + hDir[i3] * rr - px, ty = HT[o + 1] + hDir[i3 + 1] * rr - py, tz = HT[o + 2] + hDir[i3 + 2] * rr - pz;
@@ -938,9 +958,11 @@ function stepBoids(delta) {
       const sw2 = Math.sin(simT * hF[i] + hPh[i]);
       const eng = THREE.MathUtils.lerp(1, 0.12 + 0.88 * (sw2 > -0.35 ? 1 : 0.5 + 0.5 * Math.cos((sw2 + 0.35) * 4.8)), hRnd);
       steerTo(tx, ty, tz, vx, vy, vz, maxSpeed, maxForce);
-      const w = hand.follow * THREE.MathUtils.lerp(1, hW[i], hRnd) * eng * e;
+      const wf = THREE.MathUtils.lerp(1, hW[i], hRnd) * eng;
+      const w = hand.follow * wf * e;
       accx += _st[0] * w; accy += _st[1] * w; accz += _st[2] * w;
-    }
+      hEngA[i] = Math.min(1, wf); // 리더에게 얼마나 영향받는 중인지 (연결선 표시용)
+    } else hEngA[i] = 0;
     // ---------- 군무: 리더를 향해 + 리더 주위를 돎 ----------
     if (cw > 0.001 && murmur && params.choreoSplit > 0) {
       // 머머레이션: 개체마다 '움직이는 면' 위의 자기 자리(꼬리 위치 × 두 리더 사이 위치)를 스프링처럼 따라감.
@@ -1263,7 +1285,7 @@ function trailCommit() {
 //  - 무리 4개: 0번 중심 = 리더, 1–3번 중심 = 리더 근처 개체(부리더). 중심 → 구성원, 구성원 → 다음 구성원
 //  - 연결은 몇 초마다 바뀌며 서서히 나타났다 사라짐, 너무 멀어지면 끊어짐
 // =====================================================================
-const LKC = 4, LKP = 12, LKN = LKC * LKP, LKS = LKN * 2;
+const LKC = 1, LKP = 40, LKN = LKC * LKP, LKS = LKN * 2;
 const lkBoid = new Int32Array(LKN).fill(-1), lkLife = new Float32Array(LKN), lkDur = new Float32Array(LKN).fill(1);
 const lkHub = new Int32Array(LKC).fill(-1), lkHubLife = new Float32Array(LKC), lkHubDur = new Float32Array(LKC).fill(1);
 // 선분 하나 = 화면 공간에서 폭을 가진 사각형 (WebGL 선은 1px 고정이라)
@@ -1338,101 +1360,95 @@ function lkPick(px, py, pz, tries, exclude, targetD) {
   return best < 0 ? 0 : best;
 }
 const lkEnv = (life, dur) => { const u = Math.min(1, Math.max(0, life / dur)); return Math.sin(Math.PI * u) ** 0.6; };
+// 리더(손에 가장 가까운 개체) → 리더에게 영향받는 개체들. 영향이 강할수록 진하게, 놓치면 사라짐
 function updateLinks(dt) {
-  const want = hand.links && handIsActive() ? 1 : 0;
+  const want = hand.links && handIsActive() && hand.leader >= 0 ? 1 : 0;
   links.op += (want - links.op) * Math.min(1, dt * (want ? 2.5 : 0.9));
   if (!links.live) {
     if (!want) { lkLines.visible = false; ring.visible = false; return; }
     links.live = true;
-    lkBoid.fill(-1); lkHub.fill(-1);
+    lkBoid.fill(-1);
   } else if (!want && links.op < 0.003) { links.live = false; lkLines.visible = false; ring.visible = false; links.op = 0; return; }
   const n = params.count;
   _col.set(hand.leaderColor); leaderRGB[0] = _col.r; leaderRGB[1] = _col.g; leaderRGB[2] = _col.b;
-  simToWorld(mouse.x, mouse.y, mouse.z, _lw);
+  // 손이 사라져 서서히 꺼지는 동안에는 마지막 리더 자리를 유지
+  if (hand.leader >= 0 && hand.leader < n) { links.lastLeader = hand.leader; }
+  const L = links.lastLeader ?? 0;
+  boidW(L, _lw, 0);
   const maxL = worldPerPx() * Math.min(dims[0], dims[1]) * 0.45;
   const fall = (d) => 1 - THREE.MathUtils.smoothstep(d, maxL, maxL * 1.3);
-  const hubA = new Float32Array(LKC);
-  // 중심: 0 = 리더, 나머지 = 리더 근처에서 고른 부리더
-  for (let c = 0; c < LKC; c++) {
-    if (c === 0) { _hubP[0] = _lw[0]; _hubP[1] = _lw[1]; _hubP[2] = _lw[2]; hubA[0] = 1; continue; }
-    lkHubLife[c] += dt;
-    if (lkHub[c] < 0 || lkHub[c] >= n || lkHubLife[c] >= lkHubDur[c]) {
-      lkHub[c] = lkPick(_lw[0], _lw[1], _lw[2], 40, -1, maxL * (0.25 + 0.45 * Math.random()));
-      lkHubDur[c] = 5 + Math.random() * 6;
-      lkHubLife[c] = lkHub[c] >= 0 && links.op < 0.05 ? Math.random() * lkHubDur[c] * 0.5 : 0;
-    }
-    boidW(lkHub[c], _hubP, c * 3);
-    const d = Math.hypot(_hubP[c * 3] - _lw[0], _hubP[c * 3 + 1] - _lw[1], _hubP[c * 3 + 2] - _lw[2]);
-    hubA[c] = lkEnv(lkHubLife[c], lkHubDur[c]) * fall(d * 0.8);
-  }
   const op = links.op * hand.linkOpacity;
   let q = 0;
-  // 선분 (x0..→x1..), 각 끝의 색 = 개체의 흔적 색(텍스처 색)
-  const seg = (ax, ay, az, ia, aa, bx, by, bz, ib, ab) => {
+  const seg = (ax, ay, az, aa, bx, by, bz, ab) => {
     for (let k = 0; k < 4; k++) {
       const v = q * 4 + k;
       lkA[v * 3] = ax; lkA[v * 3 + 1] = ay; lkA[v * 3 + 2] = az;
       lkB[v * 3] = bx; lkB[v * 3 + 1] = by; lkB[v * 3 + 2] = bz;
-      const A = leaderRGB, oa = 0, B = leaderRGB, ob = 0; // 색 통일 (개체별 네온색 대신)
-      lkCA[v * 4] = A[oa]; lkCA[v * 4 + 1] = A[oa + 1]; lkCA[v * 4 + 2] = A[oa + 2]; lkCA[v * 4 + 3] = aa;
-      lkCB[v * 4] = B[ob]; lkCB[v * 4 + 1] = B[ob + 1]; lkCB[v * 4 + 2] = B[ob + 2]; lkCB[v * 4 + 3] = ab;
+      lkCA[v * 4] = leaderRGB[0]; lkCA[v * 4 + 1] = leaderRGB[1]; lkCA[v * 4 + 2] = leaderRGB[2]; lkCA[v * 4 + 3] = aa;
+      lkCB[v * 4] = leaderRGB[0]; lkCB[v * 4 + 1] = leaderRGB[1]; lkCB[v * 4 + 2] = leaderRGB[2]; lkCB[v * 4 + 3] = ab;
     }
     q++;
   };
-  const _b2 = new Float32Array(3);
-  const memA = new Float32Array(LKN);
-  for (let c = 0; c < LKC; c++) {
-    const hx = _hubP[c * 3], hy = _hubP[c * 3 + 1], hz = _hubP[c * 3 + 2];
-    for (let k = 0; k < LKP; k++) {
-      const m = c * LKP + k;
-      lkLife[m] += dt;
-      if (lkBoid[m] < 0 || lkBoid[m] >= n || lkLife[m] >= lkDur[m]) {
-        lkBoid[m] = lkPick(hx, hy, hz, 40, lkHub[c], maxL * (c === 0 ? 0.8 : 0.55) * (0.12 + 0.88 * Math.random() ** 0.7));
-        lkDur[m] = 1.5 + Math.random() * 3.5;
-        lkLife[m] = links.op < 0.05 ? Math.random() * lkDur[m] : 0; // 처음엔 엇갈리게
+  const hx = _lw[0], hy = _lw[1], hz = _lw[2];
+  for (let m = 0; m < LKN; m++) {
+    lkLife[m] += dt;
+    if (lkBoid[m] < 0 || lkBoid[m] >= n || lkLife[m] >= lkDur[m]) {
+      // 리더에게 영향받는 중인 개체 가운데, 가까운 것·먼 것이 섞이도록
+      const target = maxL * 0.85 * (0.1 + 0.9 * Math.random() ** 0.7);
+      let best = -1, bd = Infinity;
+      for (let t = 0; t < 48; t++) {
+        const c = (Math.random() * n) | 0;
+        if (c === L || hEngA[c] < 0.5) continue;
+        boidW(c, _bp, 0);
+        const d = Math.abs(Math.hypot(_bp[0] - hx, _bp[1] - hy, _bp[2] - hz) - target);
+        if (d < bd) { bd = d; best = c; }
       }
-      const i = lkBoid[m];
-      boidW(i, _bp, 0);
-      const d = Math.hypot(_bp[0] - hx, _bp[1] - hy, _bp[2] - hz);
-      const a = lkEnv(lkLife[m], lkDur[m]) * fall(d) * hubA[c];
-      memA[m] = a;
-      // 중심 → 구성원 (리더 쪽 끝은 리더 색 → 구성원 네온색으로 번져감)
-      const hubI = c === 0 ? -1 : lkHub[c];
-      seg(hx, hy, hz, hubI, a * op, _bp[0], _bp[1], _bp[2], i, a * op);
+      lkBoid[m] = best < 0 ? (L + 1) % n : best;
+      lkDur[m] = 1.5 + Math.random() * 3.5;
+      lkLife[m] = links.op < 0.05 ? Math.random() * lkDur[m] : 0;
     }
-    // 구성원 → 다음 구성원: 삼각형 그물
-    for (let k = 0; k < LKP; k++) {
-      const m = c * LKP + k, m2 = c * LKP + ((k + 1) % LKP);
-      const a = Math.min(memA[m], memA[m2]) * op * 0.7;
-      boidW(lkBoid[m], _bp, 0); boidW(lkBoid[m2], _b2, 0);
-      seg(_bp[0], _bp[1], _bp[2], lkBoid[m], a, _b2[0], _b2[1], _b2[2], lkBoid[m2], a);
-    }
+    const i = lkBoid[m];
+    boidW(i, _bp, 0);
+    const d = Math.hypot(_bp[0] - hx, _bp[1] - hy, _bp[2] - hz);
+    lkInf[m] += (hEngA[i] - lkInf[m]) * Math.min(1, dt * 4);
+    const a = lkEnv(lkLife[m], lkDur[m]) * fall(d) * THREE.MathUtils.smoothstep(lkInf[m], 0.3, 0.8) * op;
+    seg(hx, hy, hz, a, _bp[0], _bp[1], _bp[2], a);
   }
+  for (; q < LKS; ) seg(0, 0, 0, 0, 0, 0, 0, 0); // 남는 선분은 투명
   for (const k in lkAttrs) lkAttrs[k].needsUpdate = true;
   renderer.getDrawingBufferSize(lkMat.uniforms.uRes.value).multiplyScalar(0.5);
   const pr = renderer.getPixelRatio();
   lkMat.uniforms.uCore.value = 0.5 * hand.linkWidth * pr;
   lkMat.uniforms.uW.value = 0.5 * hand.linkWidth * pr + 1; // 띠 반폭 (+1px 가장자리 부드럽게)
   lkLines.visible = true;
-  updateRing(dt);
+  updateRing(dt, L);
 }
+const lkInf = new Float32Array(LKN);
 // ---- 리더 바깥 테두리 원: 화면을 향한 네온 고리. 반지름 = 손 모양 (주먹 작게, 편 손 크게) + 호흡 ----
 const ringMat = new THREE.ShaderMaterial({
   transparent: true, depthWrite: false, depthTest: false,
-  uniforms: { uRes: { value: new THREE.Vector2(1, 1) }, uR: { value: 40 }, uCol: { value: new THREE.Color() }, uOp: { value: 0 }, uLw: { value: 2 }, uT: { value: 0 } },
+  uniforms: { uRes: { value: new THREE.Vector2(1, 1) }, uR: { value: 40 }, uCol: { value: new THREE.Color() }, uOp: { value: 0 }, uLw: { value: 2 }, uT: { value: 0 },
+    uDir: { value: new THREE.Vector2(1, 0) }, uArrow: { value: 1 } },
   vertexShader: `uniform vec2 uRes; uniform float uR; varying vec2 vP;
     void main() {
       vec4 c = projectionMatrix * modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-      float ext = uR + 8.0;
+      float ext = uR * 2.0 + 20.0; // 원 + 바깥 화살표
       vP = position.xy * ext;            // px
       c.xy += position.xy * ext / uRes * c.w;
       gl_Position = c;
     }`,
-  fragmentShader: `uniform float uR, uOp, uLw, uT; uniform vec3 uCol; varying vec2 vP;
+  fragmentShader: `uniform float uR, uOp, uLw, uT, uArrow; uniform vec3 uCol; uniform vec2 uDir; varying vec2 vP;
     void main() {
-      // 번짐 없이 얇은 원 둘레만
+      // 번짐 없이 얇은 원 둘레
       float d = abs(length(vP) - uR);
-      float a = uOp * (1.0 - smoothstep(uLw - 0.6, uLw + 0.6, d));
+      float ring = 1.0 - smoothstep(uLw - 0.6, uLw + 0.6, d);
+      // 원 바깥의 화살표: 리더가 움직이는 방향 (짧은 줄기 + 꽉 찬 삼각형 머리)
+      float along = dot(vP, uDir), side = abs(dot(vP, vec2(-uDir.y, uDir.x)));
+      float g0 = uR * 1.25, tip = uR * 1.25 + uR * 0.9 + 6.0, head = uR * 0.55 + 4.0;
+      float stem = (1.0 - smoothstep(uLw - 0.6, uLw + 0.6, side)) * step(g0, along) * step(along, tip - head);
+      float hw = (tip - along) * 0.5;
+      float tri = step(tip - head, along) * (1.0 - smoothstep(hw - 0.6, hw + 0.6, side)) * step(along, tip);
+      float a = uOp * max(ring, max(stem, tri) * uArrow);
       if (a < 0.004) discard;
       gl_FragColor = vec4(uCol, a);
       #include <colorspace_fragment>
@@ -1441,10 +1457,26 @@ const ringMat = new THREE.ShaderMaterial({
 const ring = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), ringMat);
 ring.frustumCulled = false; ring.visible = false; ring.renderOrder = 3;
 scene.add(ring);
-function updateRing(dt) {
+const _rp = new THREE.Vector3(), _rq = new THREE.Vector3();
+function updateRing(dt, L) {
   ring.visible = hand.ring;
   if (!hand.ring) return;
   ring.position.set(_lw[0], _lw[1], _lw[2]);
+  // 화살표 방향 = 리더의 (부드러운) 진행 방향을 화면에 투영
+  const M = SIM_M, o = L * 3, sx = SV[o], sy = SV[o + 1], sz = SV[o + 2];
+  const len = Math.hypot(sx, sy, sz);
+  if (len > 1e-4) {
+    _rq.set(M[0] * sx + M[3] * sy + M[6] * sz, M[1] * sx + M[4] * sy + M[7] * sz, M[2] * sx + M[5] * sy + M[8] * sz).multiplyScalar(worldPerPx() * 5 / len);
+    _rp.copy(ring.position).project(camera); _rq.add(ring.position).project(camera);
+    const res = ringMat.uniforms.uRes.value;
+    const dx = (_rq.x - _rp.x) * res.x, dy = (_rq.y - _rp.y) * res.y, dl = Math.hypot(dx, dy);
+    if (dl > 1e-3) {
+      const D = ringMat.uniforms.uDir.value, k = Math.min(1, dt * 10);
+      D.x += (dx / dl - D.x) * k; D.y += (dy / dl - D.y) * k; D.normalize();
+    }
+    // 화면 쪽으로 곧장 날아올 때(투영 길이가 짧을 때)는 화살표를 옅게
+    ringMat.uniforms.uArrow.value = THREE.MathUtils.smoothstep(dl, 1, 4);
+  }
   const pr = renderer.getPixelRatio();
   renderer.getDrawingBufferSize(ringMat.uniforms.uRes.value).multiplyScalar(0.5);
   ringMat.uniforms.uR.value = hand.ringRadius * pr;
