@@ -157,78 +157,31 @@ const SKY_PRESETS = {
   '흐린 날': { zenith: '#7f8a98', horizon: '#d3d5d7', sun: '#ffffff', sunSize: 0.35, sunGlow: 0.25, cloud: 0.75, cloudColor: '#e6e8ea', haze: 0.6 },
   '새벽': { zenith: '#1d2a4a', horizon: '#9fb4d6', sun: '#ffd9c2', sunSize: 0.25, sunGlow: 0.5, cloud: 0.35, cloudColor: '#c9d3e6', haze: 0.65 },
 };
-const sky = { enabled: true, preset: '노을', ...SKY_PRESETS['노을'], sunX: 0.9, sunY: 0.92, cloudSpeed: 1, hazeNear: 0.55, hazeFar: 1.6,
-  // 그래픽 하늘 (리소 인쇄 · 하프톤): 하늘+돔 이미지 전체를 종이색 + 잉크 2색의 망점으로 분해해 다시 찍음
-  style: '리소 하프톤', risoAuto: true, paper: '#f1ebdf', inkA: '#2f4fa3', inkB: '#ff6f61',
-  dot: 9, misreg: 2, grain: 0.5, contrast: 1, ink: 0.45 };
-try { Object.assign(sky, JSON.parse(localStorage.getItem('flock.sky') || '{}')); } catch {}
+const sky = { enabled: true, preset: '노을', ...SKY_PRESETS['노을'], sunX: 0.9, sunY: 0.92, cloudSpeed: 1, hazeNear: 0.55, hazeFar: 1.6 };
+try { const { style, risoAuto, paper, inkA, inkB, dot, misreg, grain, contrast, ink, ...keep } = JSON.parse(localStorage.getItem('flock.sky') || '{}'); Object.assign(sky, keep); } catch {}
 const SKY_U = {
   uZen: { value: new THREE.Color() }, uHor: { value: new THREE.Color() }, uSun: { value: new THREE.Color() }, uCloudCol: { value: new THREE.Color() },
   uSunPos: { value: new THREE.Vector2() }, uSunSize: { value: 0.2 }, uSunGlow: { value: 1 }, uCloud: { value: 0.4 }, uSkyT: { value: 0 }, uYaw: { value: 0 },
   uRes: { value: new THREE.Vector2(1, 1) }, uSkyOn: { value: 1 }, uBgLin: { value: new THREE.Color() },
   uHaze: { value: 0.6 }, uHazeN: { value: 100 }, uHazeF: { value: 300 },
-  uImg: { value: null }, uImgOn: { value: 0 }, uImgOp: { value: 0.35 }, uImgAsp: { value: 1 }, uImgBlur: { value: 0 }, uImgTint: { value: 0.35 },
-  uRiso: { value: 1 }, uPaper: { value: new THREE.Color() }, uInkA: { value: new THREE.Color() }, uInkB: { value: new THREE.Color() },
-  uDot: { value: 7 }, uMis: { value: 2 }, uGrain: { value: 0.5 }, uContrast: { value: 1 }, uInk: { value: 0.55 },
-  uDomePitch: { value: 0.44 }, uDomeTan: { value: 0.7 }, uYawA: { value: 0 }, uTiles: { value: new THREE.Vector2(8, 3) }, uSeam: { value: 0.4 },
 };
 // 하늘색 함수 (배경과 개체 헤이즈가 똑같은 식을 써서 경계 없이 섞임). 색은 선형 공간
 const SKY_GLSL = `
   uniform vec3 uZen, uHor, uSun, uCloudCol, uBgLin; uniform vec2 uSunPos, uRes;
   uniform float uSunSize, uSunGlow, uCloud, uSkyT, uYaw, uSkyOn;
-  uniform vec3 uPaper, uInkA, uInkB; uniform float uRiso, uDot, uMis, uGrain, uContrast, uInk;
-  uniform sampler2D uImg; uniform vec2 uTiles; uniform float uImgOn, uImgOp, uImgAsp, uImgBlur, uImgTint, uDomePitch, uDomeTan, uYawA, uSeam;
   float skyHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
   float skyNoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
     return mix(mix(skyHash(i), skyHash(i + vec2(1, 0)), f.x), mix(skyHash(i + vec2(0, 1)), skyHash(i + vec2(1, 1)), f.x), f.y); }
   float skyFbm(vec2 p) { float a = 0.5, v = 0.0; for (int k = 0; k < 5; k++) { v += a * skyNoise(p); p = p * 2.03 + 17.1; a *= 0.5; } return v; }
-  // 망점 하나: 회전된 격자 칸의 가운데 원. cov(0~1) = 잉크가 덮는 비율
-  float halftone(vec2 p, float cov, float ang, float s) {
-    float ca = cos(ang), sa = sin(ang);
-    vec2 q = mat2(ca, -sa, sa, ca) * p / s;
-    float d = length(fract(q) - 0.5);
-    float r = sqrt(clamp(cov, 0.0, 1.0)) * 0.72;
-    float aa = 0.8 / s;
-    return cov < 0.004 ? 0.0 : 1.0 - smoothstep(r - aa, r + aa, d);
-  }
-  // 리소 인쇄: 색 c를 '종이 + 잉크A·잉크B'로 분해(최소제곱) → 잉크마다 다른 각도의 망점 → 잉크끼리 겹치면 곱해짐(오버프린트)
-  vec2 risoSep(vec3 c) {
-    c = clamp((c - 0.5) * uContrast + 0.5, 0.0, 1.0);
-    vec3 P = uPaper, u = uInkA - P, v = uInkB - P, w = c - P;
-    float uu = dot(u, u), uv = dot(u, v), vv = dot(v, v), wu = dot(w, u), wv = dot(w, v);
-    float det = uu * vv - uv * uv, a, b;
-    if (abs(det) < 1e-7) { a = wu / max(uu, 1e-6); b = 0.0; }
-    else { a = (wu * vv - wv * uv) / det; b = (wv * uu - wu * uv) / det; }
-    return clamp(vec2(a, b), 0.0, 1.0) * uInk; // 잉크 양: 낮을수록 종이가 많이 보여 가볍고, 새 실루엣이 잘 보임
-  }
-  // 망점 없이 평균낸 인쇄색 (멀리 있는 새의 헤이즈용 → 새가 망점 무늬에 묻히지 않음)
-  vec3 risoAvg(vec3 c) {
-    vec2 ab = risoSep(c); vec3 P = uPaper;
-    return P * mix(vec3(1.0), uInkA / max(P, vec3(1e-3)), ab.x) * mix(vec3(1.0), uInkB / max(P, vec3(1e-3)), ab.y);
-  }
-  vec3 riso(vec3 c, vec2 fc) {
-    vec2 ab = risoSep(c); float a = ab.x, b = ab.y; vec3 P = uPaper;
-    float da = halftone(fc, a, 0.26, uDot);
-    float db = halftone(fc + vec2(uMis, -uMis * 0.6), b, 1.31, uDot); // 판이 살짝 어긋남
-    vec3 col = P;
-    col *= mix(vec3(1.0), uInkA / max(P, vec3(1e-3)), da);
-    col *= mix(vec3(1.0), uInkB / max(P, vec3(1e-3)), db);
-    // 종이 결: 고정된 미세 얼룩 (움직이지 않음)
-    float g = skyNoise(fc * 0.35) * 0.6 + skyHash(floor(fc)) * 0.4;
-    col *= 1.0 - uGrain * 0.12 * (g - 0.5);
-    return col;
-  }
   vec3 skyBase(vec2 fc);
   vec3 skyCol(vec2 fc) {
     if (uSkyOn < 0.5) return uBgLin;
     vec3 c = skyBase(fc);
-    if (uRiso > 0.5) return riso(c, fc);
     return c + (skyHash(fc + fract(uSkyT)) - 0.5) / 255.0; // 계단 무늬 방지
   }
   vec3 skyHaze(vec2 fc) {
     if (uSkyOn < 0.5) return uBgLin;
-    vec3 c = skyBase(fc);
-    return uRiso > 0.5 ? risoAvg(c) : c;
+    return skyBase(fc);
   }
   vec3 skyBase(vec2 fc) {
     vec2 uv = fc / uRes; float asp = uRes.x / uRes.y;
@@ -245,35 +198,6 @@ const SKY_GLSL = `
     float cl = smoothstep(0.66 - uCloud * 0.3, 0.86 - uCloud * 0.3, n) * clamp(uCloud * 2.0, 0.0, 1.0);
     vec3 cc = uCloudCol * (0.8 + 0.25 * t) + uSun * exp(-r * 2.0) * 0.5 * uSunGlow;
     c = mix(c, cc, cl * 0.7);
-    // 돔 스크린: 카메라를 감싼 반구 안쪽 면에 스프레드 이미지를 판(타일)처럼 이어 붙임.
-    // 화면 픽셀마다 시선 방향(약간 올려다보는 가상 시점 + 카메라 좌우 회전)을 구해 반구의 경도·위도 → 판 좌표.
-    // 위로 갈수록 판이 좁아지며 모이고, 지평선 쪽은 헤이즈로 사라짐 → 휘어진 돔에 입힌 것처럼 보임
-    if (uImgOn > 0.5) {
-      vec3 rd = normalize(vec3((uv.x * 2.0 - 1.0) * asp * uDomeTan, (uv.y * 2.0 - 1.0) * uDomeTan, -1.0));
-      float cp = cos(uDomePitch), sp = sin(uDomePitch);
-      rd = vec3(rd.x, rd.y * cp - rd.z * sp, rd.y * sp + rd.z * cp);
-      float el = asin(clamp(rd.y, -1.0, 1.0));
-      float az = atan(rd.x, -rd.z) + uYawA;
-      vec2 tc = vec2(az * 0.15915494 * uTiles.x, el * 0.63661977 * uTiles.y); // 판 좌표 (연속)
-      vec2 iuv = fract(tc);
-      vec2 gx = dFdx(tc), gy = dFdy(tc);
-      gx = abs(gx.x) > 0.5 ? vec2(0.0) : gx; // 경도 0/360° 이음매에서 미분이 튀는 것 방지
-      float bl = exp2(uImgBlur * 6.0);
-      vec4 im = textureGrad(uImg, iuv, gx * bl, gy * bl);
-      float lum = dot(im.rgb, vec3(0.299, 0.587, 0.114));
-      vec3 ic = mix(im.rgb, c * (0.45 + 1.1 * lum), uImgTint);
-      // 판 이음새: 얇은 어두운 선 (화면에서 약 1px)
-      vec2 fw = max(fwidth(tc), vec2(1e-4));
-      vec2 ed = min(iuv, 1.0 - iuv) / fw;
-      float seam = 1.0 - smoothstep(0.5, 1.5, min(ed.x, ed.y));
-      ic *= 1.0 - 0.35 * uSeam * seam;
-      // 돔의 굴곡 명암: 위(천정)로 갈수록 살짝 밝게, 해 쪽으로 밝게
-      ic *= 0.82 + 0.25 * clamp(rd.y, 0.0, 1.0) + 0.25 * exp(-r * 1.5) * uSunGlow;
-      float fadeH = smoothstep(-0.02, 0.2, el); // 지평선 아래는 비우고 지평선 근처는 하늘로 녹아듦
-      // 리소 모드: 돔 아래(지평선 밑)는 종이색 쪽으로 밝혀 무거운 잉크 띠가 생기지 않게
-      if (uRiso > 0.5) c = mix(c, uPaper, 0.65 * (1.0 - fadeH) * uImgOp);
-      c = mix(c, ic, uImgOp * fadeH * im.a);
-    }
     return c;
   }`;
 const skyMat = new THREE.ShaderMaterial({
@@ -291,10 +215,6 @@ function applySky() {
   SKY_U.uZen.value.set(sky.zenith); SKY_U.uHor.value.set(sky.horizon); SKY_U.uSun.value.set(sky.sun); SKY_U.uCloudCol.value.set(sky.cloudColor);
   SKY_U.uSunPos.value.set(sky.sunX, sky.sunY); SKY_U.uSunSize.value = sky.sunSize; SKY_U.uSunGlow.value = sky.sunGlow; SKY_U.uCloud.value = sky.cloud;
   SKY_U.uHaze.value = sky.haze;
-  SKY_U.uRiso.value = sky.style === '리소 하프톤' ? 1 : 0;
-  SKY_U.uPaper.value.set(sky.paper); SKY_U.uInkA.value.set(sky.inkA); SKY_U.uInkB.value.set(sky.inkB);
-  const dpr = renderer.getPixelRatio();
-  SKY_U.uDot.value = sky.dot * dpr; SKY_U.uMis.value = sky.misreg * dpr; SKY_U.uGrain.value = sky.grain; SKY_U.uContrast.value = sky.contrast; SKY_U.uInk.value = sky.ink;
   SKY_U.uBgLin.value.set(params.background);
   if (typeof setBgMode === 'function') setBgMode();
   try { localStorage.setItem('flock.sky', JSON.stringify(sky)); } catch {}
@@ -302,7 +222,6 @@ function applySky() {
 function updateSky(dt) {
   SKY_U.uSkyT.value += dt * sky.cloudSpeed;
   SKY_U.uYaw.value = controls.getAzimuthalAngle() / Math.PI;
-  SKY_U.uYawA.value = -controls.getAzimuthalAngle();
   renderer.getDrawingBufferSize(SKY_U.uRes.value);
   const L = camDist();
   SKY_U.uHazeN.value = L * sky.hazeNear; SKY_U.uHazeF.value = L * sky.hazeFar;
@@ -670,6 +589,11 @@ const hand = {
   ringRadius: 9,         // 리더 원 반지름 (px, 고정)
   ring: true,            // 리더 바깥 테두리 원
   skeleton: true,        // 인식된 손을 관절 모양(점+뼈대)으로 새 화면 위에 표시
+  diagram: true,         // 손으로 조종하는 동안 화면을 '흐름 다이어그램'으로 바꿈 (검은 바탕 + 방향·대기 흐름·리더 연결만)
+  diagramBg: '#060608',
+  diagramInk: '#ffffff',
+  diagramFlow: true,     // 대기의 흐름 (흐름 화살표 격자 + 떠다니는 유선)
+  diagramArrows: true,   // 개체마다 진행 방향 화살표 (일부 개체)
   skeletonScale: 0.6,    // 화면 위 관절 손 크기 (1 = 카메라 속 손 크기를 화면 높이에 맞춘 비율)
 };
 const WAIT = '대기 중'; // 손이 없을 때 상태 (미리보기에는 글자를 띄우지 않음)
@@ -1863,11 +1787,188 @@ document.body.appendChild(stageCv);
 const sctx = stageCv.getContext('2d');
 const _skp = [0, 0], _skv = new THREE.Vector3();
 let stageDirty = false;
+// =====================================================================
+// 흐름 다이어그램 모드: 손으로 조종하는 동안 화면이 검은 바탕의 분석 도면처럼 바뀜
+//  - 개체 = 작은 점, 일부는 진행 방향 화살표
+//  - 대기의 흐름 = 무리의 화면 속 속도를 격자에 모은 흐름장 → 흐름 화살표 + 그 흐름을 따라 떠다니는 유선
+//  - 리더 = 동심원 + 화면을 가로지르는 십자선 + 라벨, 리더에게 영향받는 개체로 가는 선과 번호 붙은 네모 표시
+// =====================================================================
+const diag = { t: 0, init: false, links: [[], []], linkT: [0, 0] };
+const DSX = new Float32Array(MAX), DSY = new Float32Array(MAX), DVX = new Float32Array(MAX), DVY = new Float32Array(MAX), DOK = new Uint8Array(MAX);
+const _dgM = new THREE.Matrix4();
+let DGW = 0, DGH = 0, DF = null, DN = null, DSum = null;
+const DSEED = 48, dSeed = Float32Array.from({ length: DSEED * 2 }, () => Math.random());
+function dField(x, y, out) { // 흐름장 이중선형 보간 (화면 px → px/프레임)
+  const cs = diag.cell, gx = Math.min(DGW - 1.001, Math.max(0, x / cs - 0.5)), gy = Math.min(DGH - 1.001, Math.max(0, y / cs - 0.5));
+  const i = gx | 0, j = gy | 0, fx = gx - i, fy = gy - j;
+  for (let k = 0; k < 2; k++) {
+    const a = DF[(j * DGW + i) * 2 + k], b = DF[(j * DGW + i + 1) * 2 + k], c = DF[((j + 1) * DGW + i) * 2 + k], d = DF[((j + 1) * DGW + i + 1) * 2 + k];
+    out[k] = (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+  }
+  return out;
+}
+const _df = [0, 0];
+function arrowHead(ctx, x, y, ux, uy, s) {
+  ctx.moveTo(x, y); ctx.lineTo(x - ux * s - uy * s * 0.55, y - uy * s + ux * s * 0.55);
+  ctx.moveTo(x, y); ctx.lineTo(x - ux * s + uy * s * 0.55, y - uy * s - ux * s * 0.55);
+}
+function drawDiagram(ctx, W, Hh, dpr, t, dt) {
+  const n = params.count, a = mesh.instanceMatrix.array;
+  _dgM.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  const m = _dgM.elements;
+  // 개체 화면 위치·속도
+  for (let i = 0; i < n; i++) {
+    const k = i * 16, x = a[k + 12], y = a[k + 13], z = a[k + 14];
+    const w = m[3] * x + m[7] * y + m[11] * z + m[15];
+    if (w <= 0) { DOK[i] = 0; continue; }
+    const sx = ((m[0] * x + m[4] * y + m[8] * z + m[12]) / w * 0.5 + 0.5) * W;
+    const sy = (0.5 - (m[1] * x + m[5] * y + m[9] * z + m[13]) / w * 0.5) * Hh;
+    if (diag.init && DOK[i]) {
+      const vx = sx - DSX[i], vy = sy - DSY[i];
+      if (vx * vx + vy * vy < (W * 0.05) ** 2) { DVX[i] += (vx - DVX[i]) * 0.3; DVY[i] += (vy - DVY[i]) * 0.3; }
+    } else { DVX[i] = DVY[i] = 0; }
+    DSX[i] = sx; DSY[i] = sy; DOK[i] = 1;
+  }
+  diag.init = true;
+  // 흐름장 격자
+  const cs = Math.round(Math.max(W, Hh) / 34); diag.cell = cs;
+  const gw = Math.ceil(W / cs), gh = Math.ceil(Hh / cs);
+  if (gw !== DGW || gh !== DGH) { DGW = gw; DGH = gh; DF = new Float32Array(gw * gh * 2); DN = new Float32Array(gw * gh); DSum = new Float32Array(gw * gh * 3); }
+  DSum.fill(0);
+  for (let i = 0; i < n; i++) {
+    if (!DOK[i]) continue;
+    const gx = (DSX[i] / cs) | 0, gy = (DSY[i] / cs) | 0;
+    if (gx < 0 || gy < 0 || gx >= gw || gy >= gh) continue;
+    const c = (gy * gw + gx) * 3; DSum[c] += DVX[i]; DSum[c + 1] += DVY[i]; DSum[c + 2]++;
+  }
+  for (let c = 0; c < gw * gh; c++) {
+    const cnt = DSum[c * 3 + 2];
+    if (cnt > 0) { DF[c * 2] += (DSum[c * 3] / cnt - DF[c * 2]) * 0.08; DF[c * 2 + 1] += (DSum[c * 3 + 1] / cnt - DF[c * 2 + 1]) * 0.08; }
+    else { DF[c * 2] *= 0.985; DF[c * 2 + 1] *= 0.985; }
+    DN[c] += (Math.min(1, cnt / 12) - DN[c]) * 0.1;
+  }
+  // 바탕
+  ctx.globalAlpha = t; ctx.fillStyle = hand.diagramBg; ctx.fillRect(0, 0, W, Hh);
+  const ink = hand.diagramInk;
+  ctx.strokeStyle = ink; ctx.fillStyle = ink; ctx.lineCap = 'butt';
+  const lw = Math.max(1, dpr * 0.8);
+  // 격자 십자 표시 (빈 공기)
+  ctx.globalAlpha = t * 0.14; ctx.lineWidth = lw; ctx.beginPath();
+  const cr = 2.5 * dpr;
+  for (let j = 1; j < gh; j += 2) for (let i = 1; i < gw; i += 2) { const x = i * cs, y = j * cs; ctx.moveTo(x - cr, y); ctx.lineTo(x + cr, y); ctx.moveTo(x, y - cr); ctx.lineTo(x, y + cr); }
+  ctx.stroke();
+  if (hand.diagramFlow) {
+    // 흐름 화살표 격자: 무리가 있는 칸은 진하게, 빈 공기는 옅게
+    for (const dense of [false, true]) {
+    ctx.globalAlpha = t * (dense ? 0.4 : 0.12); ctx.beginPath();
+    for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
+      const c = j * gw + i, fx = DF[c * 2], fy = DF[c * 2 + 1], sp = Math.hypot(fx, fy);
+      if (sp < 0.15 * dpr || (DN[c] > 0.08) !== dense) continue;
+      const len = Math.min(cs * 0.85, sp * 9), ux = fx / sp, uy = fy / sp;
+      const x = (i + 0.5) * cs - ux * len / 2, y = (j + 0.5) * cs - uy * len / 2, ex = x + ux * len, ey = y + uy * len;
+      ctx.moveTo(x, y); ctx.lineTo(ex, ey); arrowHead(ctx, ex, ey, ux, uy, 3.2 * dpr);
+    }
+    ctx.stroke();
+    }
+    // 유선: 씨앗이 흐름을 따라 천천히 떠다니며, 그 자리에서 흐름을 따라 그은 긴 선
+    ctx.globalAlpha = t * 0.28; ctx.beginPath();
+    for (let s = 0; s < DSEED; s++) {
+      let x = dSeed[s * 2] * W, y = dSeed[s * 2 + 1] * Hh;
+      dField(x, y, _df);
+      const sp0 = Math.hypot(_df[0], _df[1]);
+      if (sp0 < 0.1 * dpr || Math.random() < 0.002) { dSeed[s * 2] = Math.random(); dSeed[s * 2 + 1] = Math.random(); continue; }
+      dSeed[s * 2] += _df[0] * 0.5 / W; dSeed[s * 2 + 1] += _df[1] * 0.5 / Hh;
+      if (dSeed[s * 2] < 0 || dSeed[s * 2] > 1 || dSeed[s * 2 + 1] < 0 || dSeed[s * 2 + 1] > 1) { dSeed[s * 2] = Math.random(); dSeed[s * 2 + 1] = Math.random(); continue; }
+      ctx.moveTo(x, y);
+      let ux = 0, uy = 0, steps = 0;
+      for (; steps < 28; steps++) {
+        dField(x, y, _df); const sp = Math.hypot(_df[0], _df[1]);
+        if (sp < 0.08 * dpr) break;
+        ux = _df[0] / sp; uy = _df[1] / sp; x += ux * cs * 0.4; y += uy * cs * 0.4;
+        if (x < 0 || y < 0 || x > W || y > Hh) break;
+        ctx.lineTo(x, y);
+      }
+      if (steps > 3) arrowHead(ctx, x, y, ux, uy, 4 * dpr);
+    }
+    ctx.stroke();
+  }
+  // 개체: 작은 점
+  ctx.globalAlpha = t * 0.55;
+  const ds = Math.max(1, 1.3 * dpr);
+  for (let i = 0; i < n; i++) if (DOK[i]) ctx.fillRect(DSX[i] - ds / 2, DSY[i] - ds / 2, ds, ds);
+  // 일부 개체의 진행 방향 화살표
+  if (hand.diagramArrows) {
+    ctx.globalAlpha = t * 0.6; ctx.lineWidth = lw; ctx.beginPath();
+    for (let i = 0; i < n; i += 11) {
+      if (!DOK[i]) continue;
+      const vx = DVX[i], vy = DVY[i], sp = Math.hypot(vx, vy);
+      if (sp < 0.2 * dpr) continue;
+      const ux = vx / sp, uy = vy / sp, len = Math.min(22 * dpr, 6 * dpr + sp * 4);
+      const ex = DSX[i] + ux * len, ey = DSY[i] + uy * len;
+      ctx.moveTo(DSX[i], DSY[i]); ctx.lineTo(ex, ey); arrowHead(ctx, ex, ey, ux, uy, 3 * dpr);
+    }
+    ctx.stroke();
+  }
+  // 리더
+  ctx.font = `${9 * dpr}px ui-monospace, Menlo, monospace`; ctx.textBaseline = 'middle';
+  const now = performance.now();
+  let nLead = 0;
+  for (let c = 0; c < 2; c++) {
+    const H = HANDS[c], L = H.leader;
+    if (!handOnK(c, now) || L < 0 || L >= n || !DOK[L]) continue;
+    nLead++;
+    const lx = DSX[L], ly = DSY[L];
+    // 영향받는 개체 목록 (가끔 바꿈)
+    diag.linkT[c] -= dt;
+    if (diag.linkT[c] <= 0) {
+      diag.linkT[c] = 0.9;
+      const list = [];
+      for (let k = 0; k < 400 && list.length < 56; k++) {
+        const i = (Math.random() * n) | 0;
+        if (i !== L && hGrp[i] === c && hEngA[i] > 0.5 && DOK[i]) list.push(i);
+      }
+      diag.links[c] = list;
+    }
+    ctx.lineWidth = lw;
+    // 십자선
+    ctx.globalAlpha = t * 0.2; ctx.beginPath(); ctx.moveTo(0, ly); ctx.lineTo(W, ly); ctx.moveTo(lx, 0); ctx.lineTo(lx, Hh); ctx.stroke();
+    // 연결선 + 네모 표시 + 번호
+    ctx.globalAlpha = t * 0.45; ctx.beginPath();
+    const sq = 4 * dpr;
+    diag.links[c].forEach((i) => { if (!DOK[i]) return; ctx.moveTo(lx, ly); ctx.lineTo(DSX[i], DSY[i]); ctx.rect(DSX[i] - sq / 2, DSY[i] - sq / 2, sq, sq); });
+    ctx.stroke();
+    ctx.globalAlpha = t * 0.75;
+    diag.links[c].slice(0, 14).forEach((i) => { if (DOK[i]) ctx.fillText(String(i).padStart(4, '0'), DSX[i] + sq, DSY[i] - sq); });
+    // 동심원
+    for (let r = 0; r < 5; r++) {
+      ctx.globalAlpha = t * (0.75 - r * 0.13); ctx.beginPath(); ctx.arc(lx, ly, (12 + r * r * 7 + r * 8) * dpr, 0, TAU); ctx.stroke();
+    }
+    // 리더 진행 방향 (굵은 화살표)
+    const vx = DVX[L], vy = DVY[L], sp = Math.hypot(vx, vy);
+    if (sp > 0.1 * dpr) {
+      const ux = vx / sp, uy = vy / sp, r0 = 12 * dpr, r1 = 70 * dpr;
+      ctx.globalAlpha = t; ctx.lineWidth = lw * 1.6; ctx.beginPath();
+      ctx.moveTo(lx + ux * r0, ly + uy * r0); ctx.lineTo(lx + ux * r1, ly + uy * r1); arrowHead(ctx, lx + ux * r1, ly + uy * r1, ux, uy, 7 * dpr); ctx.stroke();
+    }
+    // 라벨
+    ctx.globalAlpha = t * 0.9; ctx.lineWidth = lw;
+    const tx = lx + 16 * dpr, ty = ly - 16 * dpr;
+    ctx.strokeRect(tx - 3 * dpr, ty - 7 * dpr, 92 * dpr, 14 * dpr);
+    ctx.fillText(`L${c + 1}  ${(lx / W).toFixed(2)} ${(ly / Hh).toFixed(2)}`, tx, ty);
+  }
+  // 왼쪽 위 범례
+  ctx.globalAlpha = t * 0.7;
+  ctx.fillText(`FLOW FIELD ${gw}×${gh}   N=${n}   LEADER ${nLead}`, 14 * dpr, 18 * dpr);
+  ctx.globalAlpha = 1;
+}
 function drawStageHands(dt) {
   const dpr = renderer.getPixelRatio(), W = Math.round(innerWidth * dpr), Hh = Math.round(innerHeight * dpr);
   if (stageCv.width !== W || stageCv.height !== Hh) { stageCv.width = W; stageCv.height = Hh; }
   const now = performance.now();
-  let any = false;
+  const dWant = hand.diagram && handIsActive() ? 1 : 0;
+  diag.t += (dWant - diag.t) * Math.min(1, dt * (dWant ? 2.2 : 1.2));
+  if (diag.t < 0.003) { diag.t = 0; diag.init = false; }
+  let any = diag.t > 0;
   for (let c = 0; c < 2; c++) {
     const H = HANDS[c], on = hand.skeleton && handOnK(c, now);
     H.skOp += ((on ? 1 : 0) - H.skOp) * Math.min(1, dt * (on ? 4 : 1.5));
@@ -1877,9 +1978,10 @@ function drawStageHands(dt) {
   sctx.clearRect(0, 0, W, Hh);
   stageDirty = any;
   if (!any) return;
+  if (diag.t > 0) { const t0 = performance.now(); drawDiagram(sctx, W, Hh, dpr, diag.t, dt); prof.dg = (prof.dg || 0) * 0.95 + (performance.now() - t0) * 0.05; }
   const va = handVideo && handVideo.videoHeight ? handVideo.videoWidth / handVideo.videoHeight : 4 / 3;
   const S = Hh * hand.skeletonScale; // 카메라 영상 높이 1 → 화면 px
-  const col = hand.leaderColor;
+  const col = diag.t > 0.5 ? hand.diagramInk : hand.leaderColor;
   for (let c = 0; c < 2; c++) {
     const H = HANDS[c];
     if (!H.skOp) continue;
@@ -2205,99 +2307,8 @@ fV.addColor(params, 'background').name('배경색 (하늘을 끄면)').onChange(
 fV.add(camera, 'fov', 10, 100, 1).name('카메라 원근감 (FOV)').onChange(() => { camera.updateProjectionMatrix(); rescaleSpace(); });
 fV.add({ f() { camera.position.copy(DEFAULT_CAM); controls.target.set(0, 0, 0); } }, 'f').name('카메라 초기화');
 
-// =====================================================================
-// 하늘 위 스프레드 이미지: 이미지를 올리면 하늘 배경에 희미하게 비침 (진하기·크기·위치·흐림·하늘색 물들이기)
-// 올린 이미지는 이 브라우저(IndexedDB)에 저장되어 새로고침해도 유지 (전시용)
-// =====================================================================
 const bgColor = scene.background;
-let fSkyRef = null, fImg = null;
-const skyImg = { name: '없음', show: true, opacity: 0.35, tint: 0.35, blur: 0, tilesU: 8, tilesV: 3, pitch: 25, fov: 70, seam: 0.4 };
-try { Object.assign(skyImg, JSON.parse(localStorage.getItem('flock.skyImg') || '{}'), { name: '없음' }); } catch {}
-let skyImgTex = null;
-function applySkyImg() {
-  const U = SKY_U;
-  U.uImgOn.value = skyImgTex && skyImg.show ? 1 : 0;
-  U.uImgOp.value = skyImg.opacity; U.uImgTint.value = skyImg.tint; U.uImgBlur.value = skyImg.blur;
-  U.uTiles.value.set(skyImg.tilesU, skyImg.tilesV); U.uSeam.value = skyImg.seam;
-  U.uDomePitch.value = THREE.MathUtils.degToRad(skyImg.pitch);
-  U.uDomeTan.value = Math.tan(THREE.MathUtils.degToRad(skyImg.fov) / 2);
-  try { const { name, ...keep } = skyImg; localStorage.setItem('flock.skyImg', JSON.stringify(keep)); } catch {}
-}
-const fileDB = () => new Promise((res, rej) => {
-  const q = indexedDB.open('spread-flock', 1);
-  q.onupgradeneeded = () => q.result.createObjectStore('files');
-  q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
-});
-async function fileStore(key, file) {
-  try { const db = await fileDB(); const tx = db.transaction('files', 'readwrite');
-    file ? tx.objectStore('files').put(file, key) : tx.objectStore('files').delete(key); } catch {}
-}
-async function loadSkyImg(file, save = true) {
-  try {
-    const url = URL.createObjectURL(file);
-    let tex;
-    try { tex = await new THREE.TextureLoader().loadAsync(url); } finally { URL.revokeObjectURL(url); }
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.generateMipmaps = true; tex.minFilter = THREE.LinearMipmapLinearFilter;
-    tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
-    tex.needsUpdate = true;
-    skyImgTex?.dispose();
-    skyImgTex = tex;
-    SKY_U.uImg.value = tex; SKY_U.uImgAsp.value = tex.image.width / tex.image.height;
-    if (save && sky.style === '리소 하프톤') {
-      // 새로 올린 스프레드는 돔 전체에 꽉 차게 → 그 위에서 리소 망점으로 변환
-      skyImg.opacity = 1; skyImg.tint = 0;
-      fImg?.controllersRecursive().forEach((c) => c.updateDisplay());
-    }
-    if (sky.risoAuto) inksFromImage(tex.image);
-    skyImg.name = file.name || '저장된 이미지';
-    applySkyImg();
-    if (save) fileStore('skyimg', file);
-    toast(`하늘 배경 이미지: ${skyImg.name}`);
-  } catch (err) {
-    console.error(err);
-    toast('이미지를 불러오지 못했습니다 — ' + (err.message || err), true);
-  }
-}
-// 스프레드에서 잉크 고르기: 종이 = 가장 밝은 쪽 평균, 잉크A = 가장 어두운 쪽 평균, 잉크B = 가장 많이 쓰인 선명한 색
-function inksFromImage(img) {
-  const N = 96, cv = document.createElement('canvas'); cv.width = cv.height = N;
-  const x = cv.getContext('2d', { willReadFrequently: true }); x.drawImage(img, 0, 0, N, N);
-  const d = x.getImageData(0, 0, N, N).data, px = [];
-  for (let k = 0; k < d.length; k += 4) {
-    const r = d[k] / 255, g = d[k + 1] / 255, b = d[k + 2] / 255, mx = Math.max(r, g, b), mn = Math.min(r, g, b);
-    px.push({ r, g, b, l: 0.299 * r + 0.587 * g + 0.114 * b, s: mx > 0 ? (mx - mn) / mx : 0, h: _col.setRGB(r, g, b, THREE.SRGBColorSpace).getHSL({}, THREE.SRGBColorSpace).h });
-  }
-  px.sort((p, q) => p.l - q.l);
-  const avg = (arr) => { const o = { r: 0, g: 0, b: 0 }; arr.forEach((p) => { o.r += p.r; o.g += p.g; o.b += p.b; }); const n = arr.length || 1; return '#' + _col.setRGB(o.r / n, o.g / n, o.b / n, THREE.SRGBColorSpace).getHexString(); };
-  const n = px.length;
-  const paper = avg(px.slice(Math.floor(n * 0.85)));
-  const dark = px.slice(0, Math.max(1, Math.floor(n * 0.05)));
-  const bins = Array.from({ length: 12 }, () => []);
-  for (const p of px) if (p.s > 0.3 && p.l > 0.12 && p.l < 0.92) bins[Math.floor(p.h * 12) % 12].push(p);
-  bins.sort((a, b) => b.reduce((t, p) => t + p.s, 0) - a.reduce((t, p) => t + p.s, 0));
-  // 가장 어두운 색이 너무 밝으면(밝은 이미지) 짙은 남색으로
-  const darkHex = avg(dark);
-  // 강조색은 잉크 1과 색상이 겹치지 않는 것 중 가장 많이 쓰인 선명한 색
-  const dh = _col.set(darkHex).getHSL({}, THREE.SRGBColorSpace);
-  const okBin = bins.find((bn) => bn.length > n * 0.01 && (dh.s < 0.25 || Math.min(Math.abs(bn[0].h - dh.h), 1 - Math.abs(bn[0].h - dh.h)) > 0.08));
-  const accent = okBin ? avg(okBin) : null;
-  _col.set(darkHex);
-  sky.inkA = _col.getHSL({}, THREE.SRGBColorSpace).l > 0.45 ? '#2b2f45' : darkHex;
-  sky.inkB = accent || '#ff6f61';
-  sky.paper = paper;
-  fSkyRef?.controllersRecursive().forEach((c) => c.updateDisplay());
-  applySky();
-}
-function clearSkyImg() {
-  skyImgTex?.dispose(); skyImgTex = null; SKY_U.uImg.value = null; skyImg.name = '없음';
-  applySkyImg(); fileStore('skyimg', null);
-}
-fileStore('hdri', null); // 예전 버전에서 저장된 HDRI 정리
-const skyImgInput = document.createElement('input');
-skyImgInput.type = 'file'; skyImgInput.accept = 'image/*'; skyImgInput.style.display = 'none';
-document.body.appendChild(skyImgInput);
-skyImgInput.addEventListener('change', () => { const f = skyImgInput.files[0]; skyImgInput.value = ''; if (f) loadSkyImg(f); });
+try { indexedDB.deleteDatabase('spread-flock'); localStorage.removeItem('flock.skyImg'); } catch {} // 예전 버전의 배경 이미지·HDRI 정리
 // 배경: 하늘 (끄면 배경색)
 function setBgMode() {
   skyQuad.visible = sky.enabled;
@@ -2307,18 +2318,6 @@ function setBgMode() {
 const fSky = fV.addFolder('하늘');
 const skyCtl = [];
 fSky.add(sky, 'enabled').name('하늘 켜기 (끄면 배경색)').onChange(applySky);
-fSkyRef = fSky;
-fSky.add(sky, 'style', ['리소 하프톤', '사실적']).name('하늘 스타일').onChange(applySky);
-const fRiso = fSky.addFolder('리소 하프톤 (그래픽 하늘)');
-fRiso.add(sky, 'risoAuto').name('잉크색을 스프레드에서 자동으로').onChange((v) => { if (v && skyImgTex) inksFromImage(skyImgTex.image); });
-fRiso.addColor(sky, 'paper').name('종이색').onChange(applySky);
-fRiso.addColor(sky, 'inkA').name('잉크 1 (어두운 색)').onChange(applySky);
-fRiso.addColor(sky, 'inkB').name('잉크 2 (강조색)').onChange(applySky);
-fRiso.add(sky, 'dot', 2, 24, 0.5).name('망점 크기 (px)').onChange(applySky);
-fRiso.add(sky, 'misreg', 0, 8, 0.5).name('판 어긋남 (px)').onChange(applySky);
-fRiso.add(sky, 'grain', 0, 2, 0.01).name('종이 결').onChange(applySky);
-fRiso.add(sky, 'ink', 0.1, 1, 0.01).name('잉크 양 (낮을수록 종이가 많이)').onChange(applySky);
-fRiso.add(sky, 'contrast', 0.5, 2.5, 0.01).name('대비').onChange(applySky);
 fSky.add(sky, 'preset', Object.keys(SKY_PRESETS)).name('하늘 프리셋').onChange((v) => {
   Object.assign(sky, SKY_PRESETS[v]); skyCtl.forEach((c) => c.updateDisplay()); applySky();
 });
@@ -2338,23 +2337,6 @@ skyCtl.push(
   fSky.add(sky, 'hazeFar', 0.6, 2.5, 0.01).name('헤이즈 끝 거리').onChange(applySky),
 );
 applySky();
-fImg = fSky.addFolder('돔 스크린 (스프레드 이미지)');
-fImg.add({ f() { skyImgInput.click(); } }, 'f').name('이미지 올리기');
-fImg.add(skyImg, 'name').name('현재 이미지').listen().disable();
-fImg.add(skyImg, 'show').name('보이기').onChange(applySkyImg);
-fImg.add(skyImg, 'opacity', 0, 1, 0.01).name('진하기 (희미하게 ↔ 선명하게)').onChange(applySkyImg);
-fImg.add(skyImg, 'tint', 0, 1, 0.01).name('하늘색으로 물들이기').onChange(applySkyImg);
-fImg.add(skyImg, 'blur', 0, 1, 0.01).name('흐림').onChange(applySkyImg);
-fImg.add(skyImg, 'tilesU', 1, 24, 1).name('돔 둘레 판 개수').onChange(applySkyImg);
-fImg.add(skyImg, 'tilesV', 1, 8, 1).name('돔 위아래 판 개수').onChange(applySkyImg);
-fImg.add(skyImg, 'pitch', 0, 70, 1).name('돔 올려다보는 각도 (°)').onChange(applySkyImg);
-fImg.add(skyImg, 'fov', 30, 120, 1).name('돔 시야 (넓을수록 많이 휨)').onChange(applySkyImg);
-fImg.add(skyImg, 'seam', 0, 1, 0.01).name('판 이음새 선').onChange(applySkyImg);
-fImg.add({ f: clearSkyImg }, 'f').name('이미지 제거');
-applySkyImg();
-// 저장된 하늘 이미지 다시 불러오기
-(async () => { try { const db = await fileDB(); const q = db.transaction('files').objectStore('files').get('skyimg');
-  q.onsuccess = () => q.result && loadSkyImg(q.result, false); } catch {} })();
 
 // ---- 성능 (전시용 Mac mini 점검) ----
 const perfInfo = { fps: 60, cpuMs: 0, fpsText: '', cpuText: '', pixelRatio: Math.min(devicePixelRatio, 2) };
@@ -2394,6 +2376,11 @@ fH.add(hand, 'ring').name('리더 테두리 원');
 fH.addColor(hand, 'leaderColor').name('연결선·리더 색');
 fH.add(hand, 'preview').name('카메라 미리보기').onChange((v) => { handWrap.style.display = v && handVideo ? 'block' : 'none'; });
 fH.add(hand, 'skeleton').name('손 관절 표시 (화면)');
+fH.add(hand, 'diagram').name('손 조종 시 흐름 다이어그램 화면');
+fH.add(hand, 'diagramFlow').name('다이어그램: 대기의 흐름');
+fH.add(hand, 'diagramArrows').name('다이어그램: 개체 방향 화살표');
+fH.addColor(hand, 'diagramBg').name('다이어그램 바탕색');
+fH.addColor(hand, 'diagramInk').name('다이어그램 선 색');
 fH.add(hand, 'skeletonScale', 0.3, 3, 0.05).name('손 관절 크기 (화면)');
 if (hand.enabled) startHand(); // 기본: 시작하자마자 카메라 손 인식
 
@@ -2440,7 +2427,7 @@ function frame(dt) {
   if (PROF) { prof.sim += t1 - t0; prof.inst += performance.now() - t1; prof.n++; }
 }
 if (location.search.includes('debug')) window.__flock = {
-  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, HANDS, hGrp, applyHandLandmarks, loadSkyImg, skyImg, applySkyImg, trail, trLines, layerRGB, links, lkLines,
+  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, HANDS, hGrp, applyHandLandmarks,  trail, trLines, layerRGB, links, lkLines,
   // 검증용: 고정 dt로 n프레임 진행
   step(n, dt = 1 / 60) { for (let k = 0; k < n; k++) frame(dt); },
 };
