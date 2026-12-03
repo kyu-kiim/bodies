@@ -1866,14 +1866,14 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
   }
   diag.init = true;
   // 흐름장 격자: 손이 닿지 않은 곳은 그대로 머물고, 손이 지나간 자리만 손의 움직임 방향으로 바뀜 (잔상처럼 남음)
-  const cs = Math.round(Math.max(W, Hh) / 34); diag.cell = cs;
+  const cs = Math.round(Math.max(W, Hh) / 64); diag.cell = cs; // 촘촘한 격자
   const gw = Math.ceil(W / cs), gh = Math.ceil(Hh / cs);
   if (gw !== DGW || gh !== DGH) {
     DGW = gw; DGH = gh; DF = new Float32Array(gw * gh * 2);
     // 처음 상태: 잔잔하게 휘어 흐르는 바람 (부드러운 각도장)
-    const m0 = 0.45 * dpr, ph = Math.random() * 10;
+    const m0 = 0.45 * dpr, ph = Math.random() * 10, gs = 34 / 64; // 격자가 촘촘해져도 바람 모양의 크기는 그대로
     for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
-      const ang = 0.9 * Math.sin(i * 0.17 + j * 0.11 + ph) + 0.6 * Math.cos(j * 0.21 - i * 0.08 + ph * 0.7) - 0.3;
+      const ang = 0.9 * Math.sin((i * 0.17 + j * 0.11) * gs + ph) + 0.6 * Math.cos((j * 0.21 - i * 0.08) * gs + ph * 0.7) - 0.3;
       DF[(j * gw + i) * 2] = Math.cos(ang) * m0; DF[(j * gw + i) * 2 + 1] = Math.sin(ang) * m0;
     }
   }
@@ -1907,23 +1907,23 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
   const lw = Math.max(1, dpr * 0.8) * hand.diagramWeight;
   // 격자 십자 표시 (빈 공기)
   ctx.strokeStyle = hand.diagramFlowInk;
-  ctx.globalAlpha = dA(t, 0.14); ctx.lineWidth = lw; ctx.beginPath();
-  const cr = 2.5 * dpr;
-  for (let j = 1; j < gh; j += 2) for (let i = 1; i < gw; i += 2) { const x = i * cs, y = j * cs; ctx.moveTo(x - cr, y); ctx.lineTo(x + cr, y); ctx.moveTo(x, y - cr); ctx.lineTo(x, y + cr); }
+  ctx.globalAlpha = dA(t, 0.14); ctx.lineWidth = lw * 0.7; ctx.beginPath();
+  const cr = 1.8 * dpr;
+  for (let j = 2; j < gh; j += 4) for (let i = 2; i < gw; i += 4) { const x = i * cs, y = j * cs; ctx.moveTo(x - cr, y); ctx.lineTo(x + cr, y); ctx.moveTo(x, y - cr); ctx.lineTo(x, y + cr); }
   ctx.stroke();
   if (hand.diagramFlow) {
     // 흐름 선 격자: 화면 전체에 깔림 (손이 지나간 자리는 길고 그 방향으로)
-    ctx.globalAlpha = dA(t, 0.35); ctx.beginPath();
+    ctx.globalAlpha = dA(t, 0.32); ctx.lineWidth = lw * 0.7; ctx.beginPath();
     for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
       const c = j * gw + i, fx = DF[c * 2], fy = DF[c * 2 + 1], sp = Math.hypot(fx, fy);
       if (sp < 0.01 * dpr) continue;
-      const len = THREE.MathUtils.clamp(sp * 9, cs * 0.3, cs * 0.85), ux = fx / sp, uy = fy / sp;
+      const len = THREE.MathUtils.clamp(sp * 5, cs * 0.3, cs * 0.7), ux = fx / sp, uy = fy / sp; // 칸 안에 들어가는 짧은 선
       const x = (i + 0.5) * cs - ux * len / 2, y = (j + 0.5) * cs - uy * len / 2, ex = x + ux * len, ey = y + uy * len;
       ctx.moveTo(x, y); ctx.lineTo(ex, ey); // 대기 흐름은 화살촉 없는 선 (개체 화살표와 구분)
     }
     ctx.stroke();
   }
-  ctx.strokeStyle = ink;
+  ctx.strokeStyle = ink; ctx.lineWidth = lw;
   // 개체: 작은 점
   ctx.globalAlpha = dA(t, 0.55);
   const ds = Math.max(2, 2.2 * dpr);
