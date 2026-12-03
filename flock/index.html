@@ -143,6 +143,77 @@ function placeLights() {
     L.target.position.copy(controls.target);
   }
 }
+// =====================================================================
+// 하늘 (셰이더로 그림, 파일 없음): 위 짙은 하늘 → 지평선 옅은 색, 오른쪽 위 해 번짐, 천천히 흐르는 옅은 구름
+// 카메라 각도와 상관없이 화면 전체가 하늘로 보이도록 화면 좌표 기준으로 그린다.
+// 헤이즈: 멀리 있는 개체일수록 바로 뒤의 하늘색에 섞여 옅어짐 → 공기 원근감
+// =====================================================================
+const SKY_PRESETS = {
+  '노을': { zenith: '#2f4573', horizon: '#f2b38c', sun: '#ffc77a', sunSize: 0.22, sunGlow: 0.9, cloud: 0.45, cloudColor: '#f6d2bd', haze: 0.7 },
+  '맑은 낮': { zenith: '#3f78bd', horizon: '#cfe2f0', sun: '#fff4dc', sunSize: 0.16, sunGlow: 0.6, cloud: 0.3, cloudColor: '#ffffff', haze: 0.55 },
+  '흐린 날': { zenith: '#7f8a98', horizon: '#d3d5d7', sun: '#ffffff', sunSize: 0.35, sunGlow: 0.25, cloud: 0.75, cloudColor: '#e6e8ea', haze: 0.6 },
+  '새벽': { zenith: '#1d2a4a', horizon: '#9fb4d6', sun: '#ffd9c2', sunSize: 0.25, sunGlow: 0.5, cloud: 0.35, cloudColor: '#c9d3e6', haze: 0.65 },
+};
+const sky = { enabled: true, preset: '노을', ...SKY_PRESETS['노을'], sunX: 0.9, sunY: 0.92, cloudSpeed: 1, hazeNear: 0.55, hazeFar: 1.6 };
+try { Object.assign(sky, JSON.parse(localStorage.getItem('flock.sky') || '{}')); } catch {}
+const SKY_U = {
+  uZen: { value: new THREE.Color() }, uHor: { value: new THREE.Color() }, uSun: { value: new THREE.Color() }, uCloudCol: { value: new THREE.Color() },
+  uSunPos: { value: new THREE.Vector2() }, uSunSize: { value: 0.2 }, uSunGlow: { value: 1 }, uCloud: { value: 0.4 }, uSkyT: { value: 0 }, uYaw: { value: 0 },
+  uRes: { value: new THREE.Vector2(1, 1) }, uSkyOn: { value: 1 }, uBgLin: { value: new THREE.Color() },
+  uHaze: { value: 0.6 }, uHazeN: { value: 100 }, uHazeF: { value: 300 },
+};
+// 하늘색 함수 (배경과 개체 헤이즈가 똑같은 식을 써서 경계 없이 섞임). 색은 선형 공간
+const SKY_GLSL = `
+  uniform vec3 uZen, uHor, uSun, uCloudCol, uBgLin; uniform vec2 uSunPos, uRes;
+  uniform float uSunSize, uSunGlow, uCloud, uSkyT, uYaw, uSkyOn;
+  float skyHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+  float skyNoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(skyHash(i), skyHash(i + vec2(1, 0)), f.x), mix(skyHash(i + vec2(0, 1)), skyHash(i + vec2(1, 1)), f.x), f.y); }
+  float skyFbm(vec2 p) { float a = 0.5, v = 0.0; for (int k = 0; k < 5; k++) { v += a * skyNoise(p); p = p * 2.03 + 17.1; a *= 0.5; } return v; }
+  vec3 skyCol(vec2 fc) {
+    if (uSkyOn < 0.5) return uBgLin;
+    vec2 uv = fc / uRes; float asp = uRes.x / uRes.y;
+    float t = clamp(uv.y, 0.0, 1.0);
+    vec3 c = mix(uHor, uZen, pow(t, 0.75));
+    // 해 번짐: 가운데 밝은 원 + 넓게 퍼지는 빛
+    vec2 d = (uv - uSunPos) * vec2(asp, 1.0); float r = length(d);
+    float glow = exp(-r * r / (uSunSize * uSunSize)) * 0.8 + exp(-r / (uSunSize * 2.5)) * 0.35;
+    c += uSun * glow * uSunGlow;
+    // 구름: 화면 아래(멀리)로 갈수록 작고 납작해지는 원근 평면
+    float py = uv.y + 0.45;
+    vec2 cp = vec2((uv.x - 0.5) * asp, 1.0) / py * 1.4 + vec2(uYaw * 1.5 + uSkyT * 0.012, uSkyT * 0.003);
+    float n = skyFbm(cp * vec2(1.0, 2.2));
+    float cl = smoothstep(0.66 - uCloud * 0.3, 0.86 - uCloud * 0.3, n) * clamp(uCloud * 2.0, 0.0, 1.0);
+    vec3 cc = uCloudCol * (0.8 + 0.25 * t) + uSun * exp(-r * 2.0) * 0.5 * uSunGlow;
+    c = mix(c, cc, cl * 0.7);
+    return c + (skyHash(fc + fract(uSkyT)) - 0.5) / 255.0; // 계단 무늬 방지
+  }`;
+const skyMat = new THREE.ShaderMaterial({
+  depthTest: false, depthWrite: false, uniforms: SKY_U,
+  vertexShader: `void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+  fragmentShader: `${SKY_GLSL}
+    void main() { gl_FragColor = vec4(skyCol(gl_FragCoord.xy), 1.0);
+      #include <colorspace_fragment>
+    }`,
+});
+const skyQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), skyMat);
+skyQuad.frustumCulled = false; skyQuad.renderOrder = -2000;
+scene.add(skyQuad);
+function applySky() {
+  SKY_U.uZen.value.set(sky.zenith); SKY_U.uHor.value.set(sky.horizon); SKY_U.uSun.value.set(sky.sun); SKY_U.uCloudCol.value.set(sky.cloudColor);
+  SKY_U.uSunPos.value.set(sky.sunX, sky.sunY); SKY_U.uSunSize.value = sky.sunSize; SKY_U.uSunGlow.value = sky.sunGlow; SKY_U.uCloud.value = sky.cloud;
+  SKY_U.uHaze.value = sky.haze;
+  SKY_U.uBgLin.value.set(params.background);
+  if (typeof setBgMode === 'function') setBgMode();
+  try { localStorage.setItem('flock.sky', JSON.stringify(sky)); } catch {}
+}
+function updateSky(dt) {
+  SKY_U.uSkyT.value += dt * sky.cloudSpeed;
+  SKY_U.uYaw.value = controls.getAzimuthalAngle() / Math.PI;
+  renderer.getDrawingBufferSize(SKY_U.uRes.value);
+  const L = camDist();
+  SKY_U.uHazeN.value = L * sky.hazeNear; SKY_U.uHazeF.value = L * sky.hazeFar;
+}
 function applyLight() {
   hemi.intensity = 0.35 * params.light;
   key.intensity = 2.8 * params.light;
@@ -210,6 +281,7 @@ material.onBeforeCompile = (shader) => {
   shader.uniforms.uKeyView = KEY_VIEW;
   shader.uniforms.uFoldShade = FOLD_SHADE;
   shader.uniforms.uFoldCos = FOLD_COS;
+  Object.assign(shader.uniforms, SKY_U);
   shader.vertexShader = shader.vertexShader
     .replace('#include <common>', `#include <common>
       attribute float aSide;
@@ -241,6 +313,8 @@ material.onBeforeCompile = (shader) => {
       uniform vec3 uLeadCol;
       uniform vec3 uKeyView;
       uniform float uFoldShade;
+      uniform float uHaze, uHazeN, uHazeF;
+      ${SKY_GLSL}
       varying vec2 vSpreadUv;
       varying float vType;
       varying float vLead;
@@ -250,6 +324,11 @@ material.onBeforeCompile = (shader) => {
         float ndl = dot(normal, uKeyView);
         float away = smoothstep(0.35, -0.25, ndl);
         outgoingLight *= 1.0 - uFoldShade * vFold * away;
+      }
+      // 헤이즈: 멀수록 바로 뒤 하늘색으로 (리더는 제외)
+      {
+        float hz = uHaze * smoothstep(uHazeN, uHazeF, length(vViewPosition));
+        outgoingLight = mix(outgoingLight, skyCol(gl_FragCoord.xy), hz);
       }
       if (vLead > 0.5) outgoingLight = uLeadCol;
       #include <opaque_fragment>`)
@@ -2004,7 +2083,7 @@ fT.add({ more: false }, 'more').name('D–F 타입 보기').onChange((v) => {
 const fV = gui.addFolder('시각 요소');
 fV.add(params, 'light', 0, 2, 0.01).name('조명 강도').onChange(applyLight);
 fV.add(params, 'foldShade', 0, 1, 0.01).name('접힐 때 그늘 진하기').onChange(applyLight);
-fV.addColor(params, 'background').name('배경색').onChange((v) => bgColor.set(v));
+fV.addColor(params, 'background').name('배경색 (하늘을 끄면)').onChange((v) => { bgColor.set(v); applySky(); });
 fV.add(camera, 'fov', 10, 100, 1).name('카메라 원근감 (FOV)').onChange(() => { camera.updateProjectionMatrix(); rescaleSpace(); });
 fV.add({ f() { camera.position.copy(DEFAULT_CAM); controls.target.set(0, 0, 0); } }, 'f').name('카메라 초기화');
 
@@ -2044,7 +2123,7 @@ bgSphere.onBeforeRender = (r, sc, cam) => { bgSphere.position.copy(cam.position)
 function applyHdri() {
   const on = !!hdriTex && hdri.show;
   bgSphere.visible = on;
-  scene.background = on ? null : bgColor;
+  setBgMode();
   bgMat.uniforms.uExp.value = hdri.exposure;
   bgMat.uniforms.uRot.value = THREE.MathUtils.degToRad(hdri.rotation);
   const maxLod = hdriTex ? Math.log2(Math.max(hdriTex.image.width, hdriTex.image.height)) : 0;
@@ -2111,6 +2190,36 @@ fBg.add(hdri, 'rotation', -180, 180, 1).name('회전 (°)').onChange(applyHdri);
 fBg.add(hdri, 'lighting').name('HDRI 빛으로 개체 조명').onChange(applyHdri);
 fBg.add(hdri, 'lightAmount', 0, 3, 0.01).name('HDRI 조명 세기').onChange(applyHdri);
 fBg.add({ f: clearHdri }, 'f').name('HDRI 제거');
+// 배경 우선순위: HDRI(불러왔고 표시 켬) > 하늘 > 배경색
+function setBgMode() {
+  const h = !!hdriTex && hdri.show;
+  bgSphere.visible = h;
+  skyQuad.visible = !h && sky.enabled;
+  SKY_U.uSkyOn.value = skyQuad.visible ? 1 : 0;
+  scene.background = h || skyQuad.visible ? null : bgColor;
+}
+const fSky = fV.addFolder('하늘');
+const skyCtl = [];
+fSky.add(sky, 'enabled').name('하늘 켜기 (끄면 배경색)').onChange(applySky);
+fSky.add(sky, 'preset', Object.keys(SKY_PRESETS)).name('하늘 프리셋').onChange((v) => {
+  Object.assign(sky, SKY_PRESETS[v]); skyCtl.forEach((c) => c.updateDisplay()); applySky();
+});
+skyCtl.push(
+  fSky.addColor(sky, 'zenith').name('위쪽 하늘색').onChange(applySky),
+  fSky.addColor(sky, 'horizon').name('지평선 색').onChange(applySky),
+  fSky.addColor(sky, 'sun').name('해 빛 색').onChange(applySky),
+  fSky.add(sky, 'sunGlow', 0, 2, 0.01).name('해 번짐 세기').onChange(applySky),
+  fSky.add(sky, 'sunSize', 0.05, 0.6, 0.01).name('해 번짐 크기').onChange(applySky),
+  fSky.add(sky, 'sunX', 0, 1, 0.01).name('해 위치 가로').onChange(applySky),
+  fSky.add(sky, 'sunY', 0, 1.2, 0.01).name('해 위치 세로').onChange(applySky),
+  fSky.add(sky, 'cloud', 0, 1, 0.01).name('구름 양').onChange(applySky),
+  fSky.addColor(sky, 'cloudColor').name('구름 색').onChange(applySky),
+  fSky.add(sky, 'cloudSpeed', 0, 5, 0.1).name('구름 흐르는 속도').onChange(applySky),
+  fSky.add(sky, 'haze', 0, 1, 0.01).name('헤이즈 (먼 개체 옅게)').onChange(applySky),
+  fSky.add(sky, 'hazeNear', 0.2, 1.5, 0.01).name('헤이즈 시작 거리').onChange(applySky),
+  fSky.add(sky, 'hazeFar', 0.6, 2.5, 0.01).name('헤이즈 끝 거리').onChange(applySky),
+);
+applySky();
 // 저장된 HDRI 다시 불러오기
 (async () => { try { const db = await hdriDB(); const q = db.transaction('files').objectStore('files').get('hdri');
   q.onsuccess = () => q.result && loadHdri(q.result, false); } catch {} })();
@@ -2126,7 +2235,7 @@ function captureScreen() {
   try {
     renderer.setPixelRatio(pr);
     renderer.setSize(innerWidth, innerHeight);
-    if (capture.transparent) { scene.background = null; bgSphere.visible = false; renderer.setClearColor(0x000000, 0); }
+    if (capture.transparent) { scene.background = null; bgSphere.visible = false; skyQuad.visible = false; renderer.setClearColor(0x000000, 0); }
     renderer.render(scene, camera);
     const w = renderer.domElement.width, h = renderer.domElement.height;
     const d = new Date(), z = (x) => String(x).padStart(2, '0');
@@ -2141,7 +2250,7 @@ function captureScreen() {
       toast(`캡쳐 저장: ${name} (${w}×${h})`);
     }, 'image/png');
   } finally {
-    scene.background = oldBg; bgSphere.visible = !!hdriTex && hdri.show; renderer.setClearColor(0x000000, 1);
+    scene.background = oldBg; setBgMode(); renderer.setClearColor(0x000000, 1);
     renderer.setPixelRatio(oldPR);
     renderer.setSize(innerWidth, innerHeight);
   }
@@ -2245,6 +2354,7 @@ renderer.setAnimationLoop(() => {
   const t0 = performance.now();
   controls.update();
   placeLights();
+  updateSky(dt);
   frame(dt);
   renderer.render(scene, camera);
   // 성능 표시 (부드럽게 평균)
