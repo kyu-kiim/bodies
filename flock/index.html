@@ -1388,7 +1388,7 @@ function flySpawn(kind) {
   if (kind === 'in') {
     // 경로: 카메라 옆 화면 밖(아주 가까이)에서 들어와 → 카메라 앞을 크게 지나 → 깊은 곳으로 → 무리 속 자기 자리에 합류
     const d0 = near * 0.9, d1 = near * 1.6, d2 = D * (0.55 + Math.random() * 0.2);
-    P = [camPt(side * sc(d0)[0] * 1.9, (up + 0.3) * sc(d0)[1], d0),
+    P = [camPt(side * sc(d0)[0] * 2.6, (up + 0.3) * sc(d0)[1], d0),
       camPt(side * sc(d1)[0] * 0.25, up * 0.4 * sc(d1)[1], d1),
       camPt(-side * sc(d2)[0] * 0.3, -up * 0.3 * sc(d2)[1], d2),
       new THREE.Vector3(cx, cy, cz)];
@@ -1447,9 +1447,13 @@ function flyPose(i, p, q) {
   const comp = THREE.MathUtils.lerp(1, g.comp, Math.sin(Math.PI * THREE.MathUtils.clamp(tj, 0, 1)));
   const wob = Math.sin(simT * 1.7 + j * 2.3) * 0.15;
   flyPath(_fv, g.P, tj);
-  _fv.x += g.offs[o] * comp * (1 + wob); _fv.y += g.offs[o + 1] * comp; _fv.z += g.offs[o + 2] * comp * (1 - wob);
+  // 카메라에 가까울수록 무리 폭을 줄임 → 가까이서도 화면을 덮지 않고, 화면 밖 출발점에서 일부가 화면 안에 '툭' 생기지 않음
+  _fw.copy(_fv); camera.worldToLocal(_fw);
+  const dS = THREE.MathUtils.clamp(-_fw.z / (camDist() * 0.6), 0.12, 1);
+  const cS = comp * dS;
+  _fv.x += g.offs[o] * cS * (1 + wob); _fv.y += g.offs[o + 1] * cS; _fv.z += g.offs[o + 2] * cS * (1 - wob);
   flyPath(_fw, g.P, tj + 0.01);
-  _fw.x += g.offs[o] * comp * (1 + wob); _fw.y += g.offs[o + 1] * comp; _fw.z += g.offs[o + 2] * comp * (1 - wob);
+  _fw.x += g.offs[o] * cS * (1 + wob); _fw.y += g.offs[o + 1] * cS; _fw.z += g.offs[o + 2] * cS * (1 - wob);
   // 카메라에 너무 붙거나 뒤로 넘어가지 않게: 카메라 앞 깊이를 최소값 이상으로
   const minD = camDist() * fly.near * 0.7;
   for (const v of [_fv, _fw]) { camera.worldToLocal(v); if (-v.z < minD) v.z = -minD; camera.localToWorld(v); }
