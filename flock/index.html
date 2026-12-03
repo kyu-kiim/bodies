@@ -1793,9 +1793,8 @@ let stageDirty = false;
 // 흐름 다이어그램 모드: 손으로 조종하는 동안 배경·새는 그대로 두고 그 위에 분석 도면 선을 겹침
 //  - 개체 = 작은 점, 일부는 진행 방향 화살표
 //  - 대기의 흐름 = 무리의 화면 속 속도를 격자에 모은 흐름장 → 흐름 화살표
-//  - 리더 → 영향받는 개체로 가는 선과 번호 붙은 네모 표시
 // =====================================================================
-const diag = { t: 0, init: false, links: [[], []], linkT: [0, 0] };
+const diag = { t: 0, init: false };
 const DSX = new Float32Array(MAX), DSY = new Float32Array(MAX), DVX = new Float32Array(MAX), DVY = new Float32Array(MAX), DOK = new Uint8Array(MAX);
 const _dgM = new THREE.Matrix4();
 let DGW = 0, DGH = 0, DF = null, DN = null, DSum = null;
@@ -1878,38 +1877,10 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
     }
     ctx.stroke();
   }
-  // 리더
   ctx.font = `${9 * dpr}px ui-monospace, Menlo, monospace`; ctx.textBaseline = 'middle';
-  const now = performance.now();
-  let nLead = 0;
-  for (let c = 0; c < 2; c++) {
-    const H = HANDS[c], L = H.leader;
-    if (!handOnK(c, now) || L < 0 || L >= n || !DOK[L]) continue;
-    nLead++;
-    const lx = DSX[L], ly = DSY[L];
-    // 영향받는 개체 목록 (가끔 바꿈)
-    diag.linkT[c] -= dt;
-    if (diag.linkT[c] <= 0) {
-      diag.linkT[c] = 0.9;
-      const list = [];
-      for (let k = 0; k < 400 && list.length < 56; k++) {
-        const i = (Math.random() * n) | 0;
-        if (i !== L && hGrp[i] === c && hEngA[i] > 0.5 && DOK[i]) list.push(i);
-      }
-      diag.links[c] = list;
-    }
-    ctx.lineWidth = lw;
-    // 연결선 + 네모 표시 + 번호
-    ctx.globalAlpha = dA(t, 0.45); ctx.beginPath();
-    const sq = 4 * dpr;
-    diag.links[c].forEach((i) => { if (!DOK[i]) return; ctx.moveTo(lx, ly); ctx.lineTo(DSX[i], DSY[i]); ctx.rect(DSX[i] - sq / 2, DSY[i] - sq / 2, sq, sq); });
-    ctx.stroke();
-    ctx.globalAlpha = dA(t, 0.75);
-    diag.links[c].slice(0, 14).forEach((i) => { if (DOK[i]) ctx.fillText(String(i).padStart(4, '0'), DSX[i] + sq, DSY[i] - sq); });
-  }
   // 왼쪽 위 범례
   ctx.globalAlpha = dA(t, 0.7);
-  ctx.fillText(`FLOW FIELD ${gw}×${gh}   N=${n}   LEADER ${nLead}`, 14 * dpr, 18 * dpr);
+  ctx.fillText(`FLOW FIELD ${gw}×${gh}   N=${n}`, 14 * dpr, 18 * dpr);
   ctx.globalAlpha = 1;
 }
 function drawStageHands(dt) {
