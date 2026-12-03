@@ -88,6 +88,8 @@ const params = {
   // 시각
   scale: 0.55,         // 스프레드 크기 (1 = 280 × 220mm 실제 비율 기준 크기)
   light: 1.0,
+  silhouette: 1,       // 개체 색: 1 = 사진 속 찌르레기처럼 어두운 실루엣, 0 = 텍스처 색
+  silColor: '#16171d',
   foldShade: 0.55,     // 날개가 접힐수록 빛을 등진 쪽 페이지를 얼마나 어둡게 (0 = 조명 그대로)
   background: '#cdcbcb',
 };
@@ -137,6 +139,7 @@ scene.add(hemi, key, fill, key.target, fill.target);
 const KEY_DIR_CAM = new THREE.Vector3(1, 1, 0.7).normalize();   // 카메라 기준: 오른쪽(+x)·위(+y)·카메라 쪽(+z)
 const FILL_DIR_CAM = new THREE.Vector3(-1, -0.7, 0.5).normalize(); // 반대편 왼쪽 아래에서 약하게
 const KEY_VIEW = { value: KEY_DIR_CAM.clone() }, FOLD_SHADE = { value: 0.55 }, FOLD_COS = { value: 0.5 };
+const SIL = { value: 1 }, SIL_COL = { value: new THREE.Color('#16171d') };
 function placeLights() {
   for (const [L, d] of [[key, KEY_DIR_CAM], [fill, FILL_DIR_CAM]]) {
     L.position.copy(d).applyQuaternion(camera.quaternion).multiplyScalar(100).add(controls.target);
@@ -161,14 +164,14 @@ const SKY_U = {
   uSunPos: { value: new THREE.Vector2() }, uSunSize: { value: 0.2 }, uSunGlow: { value: 1 }, uCloud: { value: 0.4 }, uSkyT: { value: 0 }, uYaw: { value: 0 },
   uRes: { value: new THREE.Vector2(1, 1) }, uSkyOn: { value: 1 }, uBgLin: { value: new THREE.Color() },
   uHaze: { value: 0.6 }, uHazeN: { value: 100 }, uHazeF: { value: 300 },
-  uImg: { value: null }, uImgOn: { value: 0 }, uImgOp: { value: 0.18 }, uImgAsp: { value: 1 }, uImgScale: { value: 0.8 },
-  uImgPos: { value: new THREE.Vector2(0.5, 0.55) }, uImgLod: { value: 0 }, uImgTint: { value: 0.5 }, uImgFeather: { value: 0.08 },
+  uImg: { value: null }, uImgOn: { value: 0 }, uImgOp: { value: 0.35 }, uImgAsp: { value: 1 }, uImgBlur: { value: 0 }, uImgTint: { value: 0.35 },
+  uDomePitch: { value: 0.44 }, uDomeTan: { value: 0.7 }, uYawA: { value: 0 }, uTiles: { value: new THREE.Vector2(8, 3) }, uSeam: { value: 0.4 },
 };
 // 하늘색 함수 (배경과 개체 헤이즈가 똑같은 식을 써서 경계 없이 섞임). 색은 선형 공간
 const SKY_GLSL = `
   uniform vec3 uZen, uHor, uSun, uCloudCol, uBgLin; uniform vec2 uSunPos, uRes;
   uniform float uSunSize, uSunGlow, uCloud, uSkyT, uYaw, uSkyOn;
-  uniform sampler2D uImg; uniform vec2 uImgPos; uniform float uImgOn, uImgOp, uImgAsp, uImgScale, uImgLod, uImgTint, uImgFeather;
+  uniform sampler2D uImg; uniform vec2 uTiles; uniform float uImgOn, uImgOp, uImgAsp, uImgBlur, uImgTint, uDomePitch, uDomeTan, uYawA, uSeam;
   float skyHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
   float skyNoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
     return mix(mix(skyHash(i), skyHash(i + vec2(1, 0)), f.x), mix(skyHash(i + vec2(0, 1)), skyHash(i + vec2(1, 1)), f.x), f.y); }
@@ -189,18 +192,32 @@ const SKY_GLSL = `
     float cl = smoothstep(0.66 - uCloud * 0.3, 0.86 - uCloud * 0.3, n) * clamp(uCloud * 2.0, 0.0, 1.0);
     vec3 cc = uCloudCol * (0.8 + 0.25 * t) + uSun * exp(-r * 2.0) * 0.5 * uSunGlow;
     c = mix(c, cc, cl * 0.7);
-    // 스프레드 이미지: 화면 높이 대비 크기, 비율 유지. 가장자리는 부드럽게 사라지고 하늘색에 물들어 희미하게 비침
+    // 돔 스크린: 카메라를 감싼 반구 안쪽 면에 스프레드 이미지를 판(타일)처럼 이어 붙임.
+    // 화면 픽셀마다 시선 방향(약간 올려다보는 가상 시점 + 카메라 좌우 회전)을 구해 반구의 경도·위도 → 판 좌표.
+    // 위로 갈수록 판이 좁아지며 모이고, 지평선 쪽은 헤이즈로 사라짐 → 휘어진 돔에 입힌 것처럼 보임
     if (uImgOn > 0.5) {
-      vec2 q = (uv - uImgPos) * vec2(asp, 1.0) / uImgScale;
-      vec2 iuv = vec2(q.x / uImgAsp, q.y) + 0.5;
-      if (iuv.x > 0.0 && iuv.x < 1.0 && iuv.y > 0.0 && iuv.y < 1.0) {
-        float edge = min(min(iuv.x, 1.0 - iuv.x) * uImgAsp, min(iuv.y, 1.0 - iuv.y));
-        float e = uImgFeather > 0.0 ? smoothstep(0.0, uImgFeather, edge) : 1.0;
-        vec4 im = textureLod(uImg, iuv, uImgLod);
-        float lum = dot(im.rgb, vec3(0.299, 0.587, 0.114));
-        vec3 ic = mix(im.rgb, c * (0.45 + 1.1 * lum), uImgTint);
-        c = mix(c, ic, uImgOp * e * im.a);
-      }
+      vec3 rd = normalize(vec3((uv.x * 2.0 - 1.0) * asp * uDomeTan, (uv.y * 2.0 - 1.0) * uDomeTan, -1.0));
+      float cp = cos(uDomePitch), sp = sin(uDomePitch);
+      rd = vec3(rd.x, rd.y * cp - rd.z * sp, rd.y * sp + rd.z * cp);
+      float el = asin(clamp(rd.y, -1.0, 1.0));
+      float az = atan(rd.x, -rd.z) + uYawA;
+      vec2 tc = vec2(az * 0.15915494 * uTiles.x, el * 0.63661977 * uTiles.y); // 판 좌표 (연속)
+      vec2 iuv = fract(tc);
+      vec2 gx = dFdx(tc), gy = dFdy(tc);
+      gx = abs(gx.x) > 0.5 ? vec2(0.0) : gx; // 경도 0/360° 이음매에서 미분이 튀는 것 방지
+      float bl = exp2(uImgBlur * 6.0);
+      vec4 im = textureGrad(uImg, iuv, gx * bl, gy * bl);
+      float lum = dot(im.rgb, vec3(0.299, 0.587, 0.114));
+      vec3 ic = mix(im.rgb, c * (0.45 + 1.1 * lum), uImgTint);
+      // 판 이음새: 얇은 어두운 선 (화면에서 약 1px)
+      vec2 fw = max(fwidth(tc), vec2(1e-4));
+      vec2 ed = min(iuv, 1.0 - iuv) / fw;
+      float seam = 1.0 - smoothstep(0.5, 1.5, min(ed.x, ed.y));
+      ic *= 1.0 - 0.35 * uSeam * seam;
+      // 돔의 굴곡 명암: 위(천정)로 갈수록 살짝 밝게, 해 쪽으로 밝게
+      ic *= 0.82 + 0.25 * clamp(rd.y, 0.0, 1.0) + 0.25 * exp(-r * 1.5) * uSunGlow;
+      float fadeH = smoothstep(-0.02, 0.2, el); // 지평선 아래는 비우고 지평선 근처는 하늘로 녹아듦
+      c = mix(c, ic, uImgOp * fadeH * im.a);
     }
     return c + (skyHash(fc + fract(uSkyT)) - 0.5) / 255.0; // 계단 무늬 방지
   }`;
@@ -226,6 +243,7 @@ function applySky() {
 function updateSky(dt) {
   SKY_U.uSkyT.value += dt * sky.cloudSpeed;
   SKY_U.uYaw.value = controls.getAzimuthalAngle() / Math.PI;
+  SKY_U.uYawA.value = -controls.getAzimuthalAngle();
   renderer.getDrawingBufferSize(SKY_U.uRes.value);
   const L = camDist();
   SKY_U.uHazeN.value = L * sky.hazeNear; SKY_U.uHazeF.value = L * sky.hazeFar;
@@ -235,6 +253,7 @@ function applyLight() {
   key.intensity = 2.8 * params.light;
   fill.intensity = 0.25 * params.light;
   FOLD_SHADE.value = params.foldShade;
+  SIL.value = params.silhouette; SIL_COL.value.set(params.silColor);
 }
 
 // =====================================================================
@@ -298,6 +317,7 @@ material.onBeforeCompile = (shader) => {
   shader.uniforms.uFoldShade = FOLD_SHADE;
   shader.uniforms.uFoldCos = FOLD_COS;
   Object.assign(shader.uniforms, SKY_U);
+  shader.uniforms.uSil = SIL; shader.uniforms.uSilCol = SIL_COL;
   shader.vertexShader = shader.vertexShader
     .replace('#include <common>', `#include <common>
       attribute float aSide;
@@ -329,7 +349,8 @@ material.onBeforeCompile = (shader) => {
       uniform vec3 uLeadCol;
       uniform vec3 uKeyView;
       uniform float uFoldShade;
-      uniform float uHaze, uHazeN, uHazeF;
+      uniform float uHaze, uHazeN, uHazeF, uSil;
+      uniform vec3 uSilCol;
       ${SKY_GLSL}
       varying vec2 vSpreadUv;
       varying float vType;
@@ -340,6 +361,9 @@ material.onBeforeCompile = (shader) => {
         float ndl = dot(normal, uKeyView);
         float away = smoothstep(0.35, -0.25, ndl);
         outgoingLight *= 1.0 - uFoldShade * vFold * away;
+        // 실루엣: 어두운 단색. 형태(접힘)는 남도록 빛을 받는 페이지만 살짝 밝게, 등진 페이지는 더 어둡게
+        vec3 sil = uSilCol * (0.75 + 0.9 * clamp(ndl, 0.0, 1.0) * (1.0 - away)) * (1.0 - 0.35 * uFoldShade * vFold * away);
+        outgoingLight = mix(outgoingLight, sil, uSil);
       }
       // 헤이즈: 멀수록 바로 뒤 하늘색으로 (리더는 제외)
       {
@@ -575,6 +599,9 @@ const hand = {
   trailOpacity: 0.85,
   trailWidthMin: 0.1,    // 흔적 굵기 (고정): 날개를 다 접었을 때 (px)
   trailWidthMax: 1,      // 날개를 활짝 폈을 때 (px)
+  trailDash: true,       // 흔적을 끊긴 짧은 획으로 (찌르레기 장노출 사진처럼), 끄면 이어진 선
+  trailDuty: 0.45,       // 획의 길이 비율 (나머지는 빈칸)
+  trailDashSec: 0.16,    // 획 하나 + 빈칸 하나의 시간 간격 (초): 길수록 획이 길고 듬성듬성
   trailErase: true,      // 이미 지나간 경로를 (다른 새가, 또는 자기가 다시) 지나가면 그 아래의 옛 흔적을 지움
   eraseDelay: 0.25,      // 다른 새가 지나간 뒤 몇 초 차이부터 지울지 (바로 뒤따르는 새의 흔적까지 다 지우지 않게)
   links: true,           // 리더(손)와 개체들을 잇는 직선 그물
@@ -1382,14 +1409,19 @@ const slotT = new Float32Array(TR);
 const trMat = new THREE.ShaderMaterial({
   transparent: true, depthWrite: false, side: THREE.DoubleSide,
   defines: { NMAX: MAX, TR },
-  uniforms: { uHead: { value: 0 }, uFrac: { value: 0 }, uOpacity: { value: 0 }, uCount: { value: 0 },
+  uniforms: { uSil: SIL, uSilCol: SIL_COL, uLead1: LEADER_IDX, uLead2: LEADER_IDX2, uDash: { value: 1 }, uDuty: { value: 0.45 }, uDashT: { value: 0.16 }, uNow: { value: 0 },
+    uHaze: SKY_U.uHaze, uHazeN: SKY_U.uHazeN, uHazeF: SKY_U.uHazeF,
+    uHead: { value: 0 }, uFrac: { value: 0 }, uOpacity: { value: 0 }, uCount: { value: 0 },
     uRes: { value: new THREE.Vector2(1, 1) }, uWMin: { value: 0.5 }, uWMax: { value: 3 },
     uGrid: { value: gridTex }, uSlotT: { value: slotT }, uErase: { value: 1 }, uDelay: { value: 0.25 } },
   vertexShader: `
     attribute vec4 aA, aB;
     attribute vec3 aColor;
-    uniform float uHead, uFrac, uOpacity, uErase, uDelay, uWMin, uWMax;
-    uniform int uCount;
+    uniform float uHead, uFrac, uOpacity, uErase, uDelay, uWMin, uWMax, uSil, uHaze, uHazeN, uHazeF;
+    uniform vec3 uSilCol;
+    uniform float uNow;
+    uniform int uCount, uLead1, uLead2;
+    varying float vT, vPh;
     uniform vec2 uRes;
     uniform float uSlotT[TR];
     uniform highp sampler2D uGrid;
@@ -1429,14 +1461,25 @@ const trMat = new THREE.ShaderMaterial({
       p.xy += vec2(-d.y, d.x) * position.y * ext / uRes * p.w;
       vD = position.y * ext; vHW = hw;
       float a = endB ? alphaAt(slotB, boid, pb) : alphaAt(slot, boid, pa);
-      vC = vec4(aColor, uOpacity * a * min(1.0, w)); // 1px보다 가늘면 옅게
+      bool lead = boid == uLead1 || boid == uLead2;
+      vec3 col = lead ? aColor : mix(aColor, uSilCol, uSil); // 리더 흔적은 리더 색 그대로
+      // 멀리 있는 흔적은 하늘에 묻혀 옅게 (개체 헤이즈와 같은 거리)
+      float dist = length((modelViewMatrix * vec4(endB ? aB.xyz : aA.xyz, 1.0)).xyz);
+      a *= 1.0 - 0.85 * uHaze * smoothstep(uHazeN, uHazeF, dist);
+      vC = vec4(col, uOpacity * a * min(1.0, w)); // 1px보다 가늘면 옅게
+      // 끊긴 획(사진 3): 기록된 시각 기준으로 일정 간격마다 짧은 획 → 획이 제자리에 남는 스트로보 사진처럼.
+      // 가장 새 점은 '지금'. 개체마다 획 위치가 조금씩 어긋남
+      vT = endB && slotB == int(uHead) ? uNow : (endB ? uSlotT[slotB] : uSlotT[slot]);
+      vPh = fract(float(boid) * 0.6180339);
       gl_Position = p;
     }`,
   fragmentShader: `
     varying vec4 vC;
-    varying float vD, vHW;
+    varying float vD, vHW, vT, vPh;
+    uniform float uDash, uDuty, uDashT;
     void main() {
       float a = vC.a * (1.0 - smoothstep(vHW - 0.5, vHW + 0.5, abs(vD)));
+      if (uDash > 0.5) { float u = fract(vT / uDashT + vPh); a *= step(u, uDuty); }
       if (a < 0.004) discard;
       gl_FragColor = vec4(vC.rgb, a);
       #include <colorspace_fragment>
@@ -1510,6 +1553,7 @@ function trailUpdate(dt) {
   u.uOpacity.value = trail.opacity * hand.trailOpacity;
   u.uCount.value = params.count;
   u.uErase.value = hand.trailErase ? 1 : 0;
+  u.uDash.value = hand.trailDash ? 1 : 0; u.uDuty.value = hand.trailDuty; u.uDashT.value = hand.trailDashSec; u.uNow.value = trail.t;
   u.uDelay.value = hand.eraseDelay;
   u.uWMin.value = hand.trailWidthMin * pr;
   u.uWMax.value = hand.trailWidthMax * pr;
@@ -2096,6 +2140,8 @@ fT.add({ more: false }, 'more').name('D–F 타입 보기').onChange((v) => {
 const fV = gui.addFolder('시각 요소');
 fV.add(params, 'light', 0, 2, 0.01).name('조명 강도').onChange(applyLight);
 fV.add(params, 'foldShade', 0, 1, 0.01).name('접힐 때 그늘 진하기').onChange(applyLight);
+fV.add(params, 'silhouette', 0, 1, 0.01).name('실루엣 (1=어두운 새, 0=텍스처 색)').onChange(applyLight);
+fV.addColor(params, 'silColor').name('실루엣 색').onChange(applyLight);
 fV.addColor(params, 'background').name('배경색 (하늘을 끄면)').onChange((v) => { bgColor.set(v); applySky(); });
 fV.add(camera, 'fov', 10, 100, 1).name('카메라 원근감 (FOV)').onChange(() => { camera.updateProjectionMatrix(); rescaleSpace(); });
 fV.add({ f() { camera.position.copy(DEFAULT_CAM); controls.target.set(0, 0, 0); } }, 'f').name('카메라 초기화');
@@ -2105,16 +2151,16 @@ fV.add({ f() { camera.position.copy(DEFAULT_CAM); controls.target.set(0, 0, 0); 
 // 올린 이미지는 이 브라우저(IndexedDB)에 저장되어 새로고침해도 유지 (전시용)
 // =====================================================================
 const bgColor = scene.background;
-const skyImg = { name: '없음', show: true, opacity: 0.18, scale: 0.8, x: 0.5, y: 0.55, blur: 0.15, tint: 0.5, feather: 0.08 };
+const skyImg = { name: '없음', show: true, opacity: 0.35, tint: 0.35, blur: 0, tilesU: 8, tilesV: 3, pitch: 25, fov: 70, seam: 0.4 };
 try { Object.assign(skyImg, JSON.parse(localStorage.getItem('flock.skyImg') || '{}'), { name: '없음' }); } catch {}
 let skyImgTex = null;
 function applySkyImg() {
   const U = SKY_U;
   U.uImgOn.value = skyImgTex && skyImg.show ? 1 : 0;
-  U.uImgOp.value = skyImg.opacity; U.uImgScale.value = skyImg.scale; U.uImgPos.value.set(skyImg.x, skyImg.y);
-  U.uImgTint.value = skyImg.tint; U.uImgFeather.value = skyImg.feather;
-  const maxLod = skyImgTex ? Math.log2(Math.max(skyImgTex.image.width, skyImgTex.image.height)) : 0;
-  U.uImgLod.value = skyImg.blur * maxLod * 0.6;
+  U.uImgOp.value = skyImg.opacity; U.uImgTint.value = skyImg.tint; U.uImgBlur.value = skyImg.blur;
+  U.uTiles.value.set(skyImg.tilesU, skyImg.tilesV); U.uSeam.value = skyImg.seam;
+  U.uDomePitch.value = THREE.MathUtils.degToRad(skyImg.pitch);
+  U.uDomeTan.value = Math.tan(THREE.MathUtils.degToRad(skyImg.fov) / 2);
   try { const { name, ...keep } = skyImg; localStorage.setItem('flock.skyImg', JSON.stringify(keep)); } catch {}
 }
 const fileDB = () => new Promise((res, rej) => {
@@ -2184,17 +2230,18 @@ skyCtl.push(
   fSky.add(sky, 'hazeFar', 0.6, 2.5, 0.01).name('헤이즈 끝 거리').onChange(applySky),
 );
 applySky();
-const fImg = fSky.addFolder('하늘 위 스프레드 이미지');
+const fImg = fSky.addFolder('돔 스크린 (스프레드 이미지)');
 fImg.add({ f() { skyImgInput.click(); } }, 'f').name('이미지 올리기');
 fImg.add(skyImg, 'name').name('현재 이미지').listen().disable();
 fImg.add(skyImg, 'show').name('보이기').onChange(applySkyImg);
 fImg.add(skyImg, 'opacity', 0, 1, 0.01).name('진하기 (희미하게 ↔ 선명하게)').onChange(applySkyImg);
 fImg.add(skyImg, 'tint', 0, 1, 0.01).name('하늘색으로 물들이기').onChange(applySkyImg);
 fImg.add(skyImg, 'blur', 0, 1, 0.01).name('흐림').onChange(applySkyImg);
-fImg.add(skyImg, 'scale', 0.2, 2.5, 0.01).name('크기 (화면 높이 대비)').onChange(applySkyImg);
-fImg.add(skyImg, 'x', 0, 1, 0.01).name('위치 가로').onChange(applySkyImg);
-fImg.add(skyImg, 'y', 0, 1, 0.01).name('위치 세로').onChange(applySkyImg);
-fImg.add(skyImg, 'feather', 0, 0.4, 0.01).name('가장자리 부드럽게').onChange(applySkyImg);
+fImg.add(skyImg, 'tilesU', 1, 24, 1).name('돔 둘레 판 개수').onChange(applySkyImg);
+fImg.add(skyImg, 'tilesV', 1, 8, 1).name('돔 위아래 판 개수').onChange(applySkyImg);
+fImg.add(skyImg, 'pitch', 0, 70, 1).name('돔 올려다보는 각도 (°)').onChange(applySkyImg);
+fImg.add(skyImg, 'fov', 30, 120, 1).name('돔 시야 (넓을수록 많이 휨)').onChange(applySkyImg);
+fImg.add(skyImg, 'seam', 0, 1, 0.01).name('판 이음새 선').onChange(applySkyImg);
 fImg.add({ f: clearSkyImg }, 'f').name('이미지 제거');
 applySkyImg();
 // 저장된 하늘 이미지 다시 불러오기
@@ -2227,6 +2274,9 @@ fH.add(hand, 'randomness', 0, 1, 0.01).name('리더와의 상호작용 무작위
 fH.add(hand, 'trail').name('손 흔적 선 (텍스처 색)');
 fH.add(hand, 'trailSeconds', 0.5, 6, 0.1).name('흔적 길이 (초)');
 fH.add(hand, 'trailOpacity', 0, 1, 0.01).name('흔적 진하기');
+fH.add(hand, 'trailDash').name('흔적을 끊긴 획으로 (사진처럼)');
+fH.add(hand, 'trailDuty', 0.1, 0.9, 0.01).name('획 길이 비율');
+fH.add(hand, 'trailDashSec', 0.04, 0.6, 0.01).name('획 간격 (초)');
 fH.add(hand, 'trailErase').name('다시 지나간 경로 지우기');
 fH.add(hand, 'eraseDelay', 0, 2, 0.05).name('지우기 시차 (초)');
 fH.add(hand, 'links').name('리더 연결선');
