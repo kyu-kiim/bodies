@@ -1403,15 +1403,21 @@ function flySpawn(kind) {
       camPt(-side * sc(d2)[0] * 0.3, -up * 0.3 * sc(d2)[1], d2),
       new THREE.Vector3(cx, cy, cz)];
   } else {
-  // 경로: 무리 속 출발 → 멀리 깊은 곳에서 크게 휘어 → 카메라 바로 앞(화면 안쪽)을 스치듯 → 다시 깊은 곳 무리 쪽으로
-  P = [new THREE.Vector3(cx, cy, cz)];
-  const d1 = D * (1.25 + Math.random() * 0.3), d2 = near, d3 = D * (0.7 + Math.random() * 0.3);
-  P.push(camPt(-side * sc(d1)[0] * 0.5, up * sc(d1)[1] * 0.5, d1));
-  P.push(camPt(side * sc(d2)[0] * (0.15 + Math.random() * 0.35), (up * 0.5 + 0.1) * sc(d2)[1], d2));
-  P.push(camPt(side * sc(d3)[0] * 0.55, -up * sc(d3)[1] * 0.4, d3));
-  P.push(controls.target.clone().add(new THREE.Vector3((Math.random() - 0.5) * D * 0.3, (Math.random() - 0.5) * D * 0.2, (Math.random() - 0.5) * D * 0.3)));
+  // 경로: 무리에서 빠져나와 가까운 화면 가장자리 밖으로 나감 → 화면 밖에서 크게 돌아 카메라 바로 옆으로 →
+  //       카메라 앞을 가까이 지나 → 다시 깊은 곳 무리 속으로 합류 (도는 부분은 화면 밖이라 보이지 않음)
+  const c0 = new THREE.Vector3(cx, cy, cz), ndc = c0.clone().project(camera);
+  const sE = Math.abs(ndc.x) > 0.15 ? Math.sign(ndc.x) : side; // 무리가 있는 쪽 가장자리로 나감
+  const yE = THREE.MathUtils.clamp(ndc.y, -0.6, 0.6);
+  const dA = D * 0.95, dB = D * 0.5, dC = near * 1.5, dD = near * 2, dE = D * (0.65 + Math.random() * 0.2);
+  P = [c0,
+    camPt(sE * sc(dA)[0] * 1.0, yE * sc(dA)[1], dA),            // 가장자리에 닿음
+    camPt(sE * sc(dB)[0] * 1.8, (yE + up) * 0.5 * sc(dB)[1], dB), // 화면 밖
+    camPt(sE * sc(dC)[0] * 1.7, up * 0.6 * sc(dC)[1], dC),        // 화면 밖, 카메라 바로 옆
+    camPt(-sE * sc(dD)[0] * 0.2, (up * 0.3 + 0.05) * sc(dD)[1], dD), // 카메라 앞을 가까이 지남
+    camPt(-sE * sc(dE)[0] * 0.35, -up * 0.3 * sc(dE)[1], dE),     // 다시 깊은 곳
+    c0.clone()];                                                    // 합류 (마지막엔 각자 실제 자리와 섞임)
   }
-  const g = { kind, mem, offs, lag, P, t: 0, dur: (kind === 'in' ? 7 + Math.random() * 3 : 9 + Math.random() * 4) / Math.max(0.2, fly.speed), comp: 0.85 };
+  const g = { kind, mem, offs, lag, P, t: 0, dur: (kind === 'in' ? 7 + Math.random() * 3 : 12 + Math.random() * 3) / Math.max(0.2, fly.speed), comp: 0.85 };
   const gi = fly.list.length;
   mem.forEach((i, j) => { flyIdx[i] = gi; flyMem[i] = j; });
   fly.list.push(g);
@@ -1454,6 +1460,9 @@ function flyPose(i, p, q) {
   _fv.x += g.offs[o] * comp * (1 + wob); _fv.y += g.offs[o + 1] * comp; _fv.z += g.offs[o + 2] * comp * (1 - wob);
   flyPath(_fw, g.P, tj + 0.01);
   _fw.x += g.offs[o] * comp * (1 + wob); _fw.y += g.offs[o + 1] * comp; _fw.z += g.offs[o + 2] * comp * (1 - wob);
+  // 카메라에 너무 붙거나 뒤로 넘어가지 않게: 카메라 앞 깊이를 최소값 이상으로
+  const minD = camDist() * fly.near * 0.7;
+  for (const v of [_fv, _fw]) { camera.worldToLocal(v); if (-v.z < minD) v.z = -minD; camera.localToWorld(v); }
   p.lerp(_fv, w);
   _fz.subVectors(_fv, _fw); if (_fz.lengthSq() < 1e-12) return; _fz.normalize(); // z = −진행 방향
   _fx.set(0, 1, 0).cross(_fz).normalize(); _fy.crossVectors(_fz, _fx);
