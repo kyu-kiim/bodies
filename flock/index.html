@@ -591,7 +591,7 @@ const hand = {
   skeleton: true,        // 인식된 손을 관절 모양(점+뼈대)으로 새 화면 위에 표시
   diagram: true,         // 손으로 조종하는 동안 지금 화면 위에 '흐름 다이어그램'을 겹침 (방향·대기 흐름·리더 연결)
   diagramInk: '#ffffff',
-  diagramFlow: true,     // 대기의 흐름 (흐름 화살표 격자 + 떠다니는 유선)
+  diagramFlow: true,     // 대기의 흐름 (흐름 화살표 격자)
   diagramArrows: true,   // 개체마다 진행 방향 화살표 (일부 개체)
   skeletonScale: 0.6,    // 화면 위 관절 손 크기 (1 = 카메라 속 손 크기를 화면 높이에 맞춘 비율)
 };
@@ -1789,24 +1789,13 @@ let stageDirty = false;
 // =====================================================================
 // 흐름 다이어그램 모드: 손으로 조종하는 동안 배경·새는 그대로 두고 그 위에 분석 도면 선을 겹침
 //  - 개체 = 작은 점, 일부는 진행 방향 화살표
-//  - 대기의 흐름 = 무리의 화면 속 속도를 격자에 모은 흐름장 → 흐름 화살표 + 그 흐름을 따라 떠다니는 유선
+//  - 대기의 흐름 = 무리의 화면 속 속도를 격자에 모은 흐름장 → 흐름 화살표
 //  - 리더 = 동심원 + 화면을 가로지르는 십자선 + 라벨, 리더에게 영향받는 개체로 가는 선과 번호 붙은 네모 표시
 // =====================================================================
 const diag = { t: 0, init: false, links: [[], []], linkT: [0, 0] };
 const DSX = new Float32Array(MAX), DSY = new Float32Array(MAX), DVX = new Float32Array(MAX), DVY = new Float32Array(MAX), DOK = new Uint8Array(MAX);
 const _dgM = new THREE.Matrix4();
 let DGW = 0, DGH = 0, DF = null, DN = null, DSum = null;
-const DSEED = 48, dSeed = Float32Array.from({ length: DSEED * 2 }, () => Math.random());
-function dField(x, y, out) { // 흐름장 이중선형 보간 (화면 px → px/프레임)
-  const cs = diag.cell, gx = Math.min(DGW - 1.001, Math.max(0, x / cs - 0.5)), gy = Math.min(DGH - 1.001, Math.max(0, y / cs - 0.5));
-  const i = gx | 0, j = gy | 0, fx = gx - i, fy = gy - j;
-  for (let k = 0; k < 2; k++) {
-    const a = DF[(j * DGW + i) * 2 + k], b = DF[(j * DGW + i + 1) * 2 + k], c = DF[((j + 1) * DGW + i) * 2 + k], d = DF[((j + 1) * DGW + i + 1) * 2 + k];
-    out[k] = (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
-  }
-  return out;
-}
-const _df = [0, 0];
 function arrowHead(ctx, x, y, ux, uy, s) {
   ctx.moveTo(x, y); ctx.lineTo(x - ux * s - uy * s * 0.55, y - uy * s + ux * s * 0.55);
   ctx.moveTo(x, y); ctx.lineTo(x - ux * s + uy * s * 0.55, y - uy * s - ux * s * 0.55);
@@ -1867,27 +1856,6 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
     }
     ctx.stroke();
     }
-    // 유선: 씨앗이 흐름을 따라 천천히 떠다니며, 그 자리에서 흐름을 따라 그은 긴 선
-    ctx.globalAlpha = t * 0.28; ctx.beginPath();
-    for (let s = 0; s < DSEED; s++) {
-      let x = dSeed[s * 2] * W, y = dSeed[s * 2 + 1] * Hh;
-      dField(x, y, _df);
-      const sp0 = Math.hypot(_df[0], _df[1]);
-      if (sp0 < 0.1 * dpr || Math.random() < 0.002) { dSeed[s * 2] = Math.random(); dSeed[s * 2 + 1] = Math.random(); continue; }
-      dSeed[s * 2] += _df[0] * 0.5 / W; dSeed[s * 2 + 1] += _df[1] * 0.5 / Hh;
-      if (dSeed[s * 2] < 0 || dSeed[s * 2] > 1 || dSeed[s * 2 + 1] < 0 || dSeed[s * 2 + 1] > 1) { dSeed[s * 2] = Math.random(); dSeed[s * 2 + 1] = Math.random(); continue; }
-      ctx.moveTo(x, y);
-      let ux = 0, uy = 0, steps = 0;
-      for (; steps < 28; steps++) {
-        dField(x, y, _df); const sp = Math.hypot(_df[0], _df[1]);
-        if (sp < 0.08 * dpr) break;
-        ux = _df[0] / sp; uy = _df[1] / sp; x += ux * cs * 0.4; y += uy * cs * 0.4;
-        if (x < 0 || y < 0 || x > W || y > Hh) break;
-        ctx.lineTo(x, y);
-      }
-      if (steps > 3) arrowHead(ctx, x, y, ux, uy, 4 * dpr);
-    }
-    ctx.stroke();
   }
   // 개체: 작은 점
   ctx.globalAlpha = t * 0.55;
