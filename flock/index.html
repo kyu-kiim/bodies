@@ -1793,7 +1793,7 @@ let stageDirty = false;
 // 흐름 다이어그램 모드: 손으로 조종하는 동안 배경·새는 그대로 두고 그 위에 분석 도면 선을 겹침
 //  - 개체 = 작은 점, 일부는 진행 방향 화살표
 //  - 대기의 흐름 = 무리의 화면 속 속도를 격자에 모은 흐름장 → 흐름 화살표
-//  - 리더 = 동심원 + 화면을 가로지르는 십자선 + 라벨, 리더에게 영향받는 개체로 가는 선과 번호 붙은 네모 표시
+//  - 리더 → 영향받는 개체로 가는 선과 번호 붙은 네모 표시
 // =====================================================================
 const diag = { t: 0, init: false, links: [[], []], linkT: [0, 0] };
 const DSX = new Float32Array(MAX), DSY = new Float32Array(MAX), DVX = new Float32Array(MAX), DVY = new Float32Array(MAX), DOK = new Uint8Array(MAX);
@@ -1899,8 +1899,6 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
       diag.links[c] = list;
     }
     ctx.lineWidth = lw;
-    // 십자선
-    ctx.globalAlpha = dA(t, 0.2); ctx.beginPath(); ctx.moveTo(0, ly); ctx.lineTo(W, ly); ctx.moveTo(lx, 0); ctx.lineTo(lx, Hh); ctx.stroke();
     // 연결선 + 네모 표시 + 번호
     ctx.globalAlpha = dA(t, 0.45); ctx.beginPath();
     const sq = 4 * dpr;
@@ -1908,22 +1906,6 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
     ctx.stroke();
     ctx.globalAlpha = dA(t, 0.75);
     diag.links[c].slice(0, 14).forEach((i) => { if (DOK[i]) ctx.fillText(String(i).padStart(4, '0'), DSX[i] + sq, DSY[i] - sq); });
-    // 동심원
-    for (let r = 0; r < 5; r++) {
-      ctx.globalAlpha = dA(t, (0.75 - r * 0.13)); ctx.beginPath(); ctx.arc(lx, ly, (12 + r * r * 7 + r * 8) * dpr, 0, TAU); ctx.stroke();
-    }
-    // 리더 진행 방향 (굵은 화살표)
-    const vx = DVX[L], vy = DVY[L], sp = Math.hypot(vx, vy);
-    if (sp > 0.1 * dpr) {
-      const ux = vx / sp, uy = vy / sp, r0 = 12 * dpr, r1 = 70 * dpr;
-      ctx.globalAlpha = t; ctx.lineWidth = lw * 1.8; ctx.beginPath();
-      ctx.moveTo(lx + ux * r0, ly + uy * r0); ctx.lineTo(lx + ux * r1, ly + uy * r1); arrowHead(ctx, lx + ux * r1, ly + uy * r1, ux, uy, 7 * dpr); ctx.stroke();
-    }
-    // 라벨
-    ctx.globalAlpha = dA(t, 0.9); ctx.lineWidth = lw;
-    const tx = lx + 16 * dpr, ty = ly - 16 * dpr;
-    ctx.strokeRect(tx - 3 * dpr, ty - 7 * dpr, 92 * dpr, 14 * dpr);
-    ctx.fillText(`L${c + 1}  ${(lx / W).toFixed(2)} ${(ly / Hh).toFixed(2)}`, tx, ty);
   }
   // 왼쪽 위 범례
   ctx.globalAlpha = dA(t, 0.7);
