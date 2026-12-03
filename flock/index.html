@@ -591,6 +591,9 @@ const hand = {
   skeleton: true,        // 인식된 손을 관절 모양(점+뼈대)으로 새 화면 위에 표시
   diagram: true,         // 손으로 조종하는 동안 지금 화면 위에 '흐름 다이어그램'을 겹침 (방향·대기 흐름·리더 연결)
   diagramInk: '#ffffff',
+  diagramStrength: 1.8,  // 다이어그램 선 진하기 (투명도 배율)
+  diagramWeight: 1.6,    // 다이어그램 선 굵기 배율
+  diagramHideBirds: true, // 다이어그램이 켜지면 3D 새를 감추고 점·화살표로만 표시
   diagramFlow: true,     // 대기의 흐름 (흐름 화살표 격자)
   diagramArrows: true,   // 개체마다 진행 방향 화살표 (일부 개체)
   skeletonScale: 0.6,    // 화면 위 관절 손 크기 (1 = 카메라 속 손 크기를 화면 높이에 맞춘 비율)
@@ -1800,6 +1803,7 @@ function arrowHead(ctx, x, y, ux, uy, s) {
   ctx.moveTo(x, y); ctx.lineTo(x - ux * s - uy * s * 0.55, y - uy * s + ux * s * 0.55);
   ctx.moveTo(x, y); ctx.lineTo(x - ux * s + uy * s * 0.55, y - uy * s - ux * s * 0.55);
 }
+const dA = (t, a) => t * Math.min(1, a * hand.diagramStrength);
 function drawDiagram(ctx, W, Hh, dpr, t, dt) {
   const n = params.count, a = mesh.instanceMatrix.array;
   _dgM.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
@@ -1837,16 +1841,16 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
   }
   const ink = hand.diagramInk;
   ctx.strokeStyle = ink; ctx.fillStyle = ink; ctx.lineCap = 'butt';
-  const lw = Math.max(1, dpr * 0.8);
+  const lw = Math.max(1, dpr * 0.8) * hand.diagramWeight;
   // 격자 십자 표시 (빈 공기)
-  ctx.globalAlpha = t * 0.14; ctx.lineWidth = lw; ctx.beginPath();
+  ctx.globalAlpha = dA(t, 0.14); ctx.lineWidth = lw; ctx.beginPath();
   const cr = 2.5 * dpr;
   for (let j = 1; j < gh; j += 2) for (let i = 1; i < gw; i += 2) { const x = i * cs, y = j * cs; ctx.moveTo(x - cr, y); ctx.lineTo(x + cr, y); ctx.moveTo(x, y - cr); ctx.lineTo(x, y + cr); }
   ctx.stroke();
   if (hand.diagramFlow) {
     // 흐름 화살표 격자: 무리가 있는 칸은 진하게, 빈 공기는 옅게
     for (const dense of [false, true]) {
-    ctx.globalAlpha = t * (dense ? 0.4 : 0.12); ctx.beginPath();
+    ctx.globalAlpha = dA(t, (dense ? 0.4 : 0.12)); ctx.beginPath();
     for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
       const c = j * gw + i, fx = DF[c * 2], fy = DF[c * 2 + 1], sp = Math.hypot(fx, fy);
       if (sp < 0.15 * dpr || (DN[c] > 0.08) !== dense) continue;
@@ -1858,12 +1862,12 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
     }
   }
   // 개체: 작은 점
-  ctx.globalAlpha = t * 0.55;
-  const ds = Math.max(1, 1.3 * dpr);
+  ctx.globalAlpha = dA(t, 0.55);
+  const ds = Math.max(2, 2.2 * dpr);
   for (let i = 0; i < n; i++) if (DOK[i]) ctx.fillRect(DSX[i] - ds / 2, DSY[i] - ds / 2, ds, ds);
   // 일부 개체의 진행 방향 화살표
   if (hand.diagramArrows) {
-    ctx.globalAlpha = t * 0.6; ctx.lineWidth = lw; ctx.beginPath();
+    ctx.globalAlpha = dA(t, 0.6); ctx.lineWidth = lw; ctx.beginPath();
     for (let i = 0; i < n; i += 11) {
       if (!DOK[i]) continue;
       const vx = DVX[i], vy = DVY[i], sp = Math.hypot(vx, vy);
@@ -1896,33 +1900,33 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
     }
     ctx.lineWidth = lw;
     // 십자선
-    ctx.globalAlpha = t * 0.2; ctx.beginPath(); ctx.moveTo(0, ly); ctx.lineTo(W, ly); ctx.moveTo(lx, 0); ctx.lineTo(lx, Hh); ctx.stroke();
+    ctx.globalAlpha = dA(t, 0.2); ctx.beginPath(); ctx.moveTo(0, ly); ctx.lineTo(W, ly); ctx.moveTo(lx, 0); ctx.lineTo(lx, Hh); ctx.stroke();
     // 연결선 + 네모 표시 + 번호
-    ctx.globalAlpha = t * 0.45; ctx.beginPath();
+    ctx.globalAlpha = dA(t, 0.45); ctx.beginPath();
     const sq = 4 * dpr;
     diag.links[c].forEach((i) => { if (!DOK[i]) return; ctx.moveTo(lx, ly); ctx.lineTo(DSX[i], DSY[i]); ctx.rect(DSX[i] - sq / 2, DSY[i] - sq / 2, sq, sq); });
     ctx.stroke();
-    ctx.globalAlpha = t * 0.75;
+    ctx.globalAlpha = dA(t, 0.75);
     diag.links[c].slice(0, 14).forEach((i) => { if (DOK[i]) ctx.fillText(String(i).padStart(4, '0'), DSX[i] + sq, DSY[i] - sq); });
     // 동심원
     for (let r = 0; r < 5; r++) {
-      ctx.globalAlpha = t * (0.75 - r * 0.13); ctx.beginPath(); ctx.arc(lx, ly, (12 + r * r * 7 + r * 8) * dpr, 0, TAU); ctx.stroke();
+      ctx.globalAlpha = dA(t, (0.75 - r * 0.13)); ctx.beginPath(); ctx.arc(lx, ly, (12 + r * r * 7 + r * 8) * dpr, 0, TAU); ctx.stroke();
     }
     // 리더 진행 방향 (굵은 화살표)
     const vx = DVX[L], vy = DVY[L], sp = Math.hypot(vx, vy);
     if (sp > 0.1 * dpr) {
       const ux = vx / sp, uy = vy / sp, r0 = 12 * dpr, r1 = 70 * dpr;
-      ctx.globalAlpha = t; ctx.lineWidth = lw * 1.6; ctx.beginPath();
+      ctx.globalAlpha = t; ctx.lineWidth = lw * 1.8; ctx.beginPath();
       ctx.moveTo(lx + ux * r0, ly + uy * r0); ctx.lineTo(lx + ux * r1, ly + uy * r1); arrowHead(ctx, lx + ux * r1, ly + uy * r1, ux, uy, 7 * dpr); ctx.stroke();
     }
     // 라벨
-    ctx.globalAlpha = t * 0.9; ctx.lineWidth = lw;
+    ctx.globalAlpha = dA(t, 0.9); ctx.lineWidth = lw;
     const tx = lx + 16 * dpr, ty = ly - 16 * dpr;
     ctx.strokeRect(tx - 3 * dpr, ty - 7 * dpr, 92 * dpr, 14 * dpr);
     ctx.fillText(`L${c + 1}  ${(lx / W).toFixed(2)} ${(ly / Hh).toFixed(2)}`, tx, ty);
   }
   // 왼쪽 위 범례
-  ctx.globalAlpha = t * 0.7;
+  ctx.globalAlpha = dA(t, 0.7);
   ctx.fillText(`FLOW FIELD ${gw}×${gh}   N=${n}   LEADER ${nLead}`, 14 * dpr, 18 * dpr);
   ctx.globalAlpha = 1;
 }
@@ -2345,6 +2349,9 @@ fH.add(hand, 'diagram').name('손 조종 시 흐름 다이어그램 화면');
 fH.add(hand, 'diagramFlow').name('다이어그램: 대기의 흐름');
 fH.add(hand, 'diagramArrows').name('다이어그램: 개체 방향 화살표');
 fH.addColor(hand, 'diagramInk').name('다이어그램 선 색');
+fH.add(hand, 'diagramStrength', 0.5, 4, 0.1).name('다이어그램 선 진하기');
+fH.add(hand, 'diagramWeight', 0.5, 4, 0.1).name('다이어그램 선 굵기');
+fH.add(hand, 'diagramHideBirds').name('다이어그램: 새를 점으로만');
 fH.add(hand, 'skeletonScale', 0.3, 3, 0.05).name('손 관절 크기 (화면)');
 if (hand.enabled) startHand(); // 기본: 시작하자마자 카메라 손 인식
 
@@ -2406,7 +2413,12 @@ renderer.setAnimationLoop(() => {
   placeLights();
   updateSky(dt);
   frame(dt);
+  // 흐름 다이어그램이 켜지면 3D 새(와 궤적·연결선)는 감추고, 점·화살표로만 보여줌. 하늘은 그대로
+  const dgHide = hand.diagramHideBirds && diag.t > 0.45;
+  const vis = dgHide ? [mesh.visible, trLines.visible, lkLines.visible, ...rings.map((r) => r.visible)] : null;
+  if (dgHide) { mesh.visible = trLines.visible = lkLines.visible = false; rings.forEach((r) => (r.visible = false)); }
   renderer.render(scene, camera);
+  if (dgHide) { mesh.visible = vis[0]; trLines.visible = vis[1]; lkLines.visible = vis[2]; rings.forEach((r, i) => (r.visible = vis[3 + i])); }
   // 성능 표시 (부드럽게 평균)
   if (raw > 0) perfInfo.fps += (1 / raw - perfInfo.fps) * 0.05;
   perfInfo.cpuMs += (performance.now() - t0 - perfInfo.cpuMs) * 0.05;
