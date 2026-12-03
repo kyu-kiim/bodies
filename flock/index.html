@@ -1896,7 +1896,10 @@ function pickType(index) { pendingType = index; fileInput.click(); }
 addEventListener('dragover', (e) => e.preventDefault());
 addEventListener('drop', async (e) => {
   e.preventDefault();
-  const files = [...e.dataTransfer.files].filter(isImageFile);
+  const all = [...e.dataTransfer.files];
+  const hdr = all.find((f) => HDRI_EXT.test(f.name)); // .hdr / .exr 은 배경 HDRI로
+  if (hdr) loadHdri(hdr);
+  const files = all.filter((f) => !HDRI_EXT.test(f.name) && isImageFile(f));
   let cursor = 0;
   for (const f of files) {
     let idx = slots.findIndex((s, i) => i >= cursor && (!s.loaded || s.isDefault)); // 빈 타입·기본색 타입부터
@@ -2001,9 +2004,116 @@ fT.add({ more: false }, 'more').name('D–F 타입 보기').onChange((v) => {
 const fV = gui.addFolder('시각 요소');
 fV.add(params, 'light', 0, 2, 0.01).name('조명 강도').onChange(applyLight);
 fV.add(params, 'foldShade', 0, 1, 0.01).name('접힐 때 그늘 진하기').onChange(applyLight);
-fV.addColor(params, 'background').name('배경색').onChange((v) => scene.background.set(v));
+fV.addColor(params, 'background').name('배경색').onChange((v) => bgColor.set(v));
 fV.add(camera, 'fov', 10, 100, 1).name('카메라 원근감 (FOV)').onChange(() => { camera.updateProjectionMatrix(); rescaleSpace(); });
 fV.add({ f() { camera.position.copy(DEFAULT_CAM); controls.target.set(0, 0, 0); } }, 'f').name('카메라 초기화');
+
+// =====================================================================
+// 배경 HDRI: .hdr / .exr (또는 일반 파노라마 jpg·png) 파일을 버튼으로 고르거나 화면에 끌어다 놓기
+//  - 배경: 카메라를 감싸는 구에 파노라마를 그림 (회전·흐림·밝기 조절, 밝은 부분은 톤매핑으로 부드럽게)
+//  - 조명(선택): HDRI의 빛을 개체 조명에 더함. 기본은 꺼짐 → 오른쪽 위 고정 조명 그대로
+//  - 불러온 파일은 이 브라우저(IndexedDB)에 저장되어 새로고침해도 유지 (전시용)
+// =====================================================================
+const HDRI_EXT = /\.(hdr|exr)$/i;
+const hdri = { name: '없음', show: true, exposure: 1, blur: 0, rotation: 0, lighting: false, lightAmount: 0.6 };
+try { Object.assign(hdri, JSON.parse(localStorage.getItem('flock.hdri') || '{}'), { name: '없음' }); } catch {} // 마지막 조절값
+let hdriTex = null, hdriEnv = null;
+const pmrem = new THREE.PMREMGenerator(renderer);
+const bgMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthTest: false, depthWrite: false,
+  uniforms: { uMap: { value: null }, uExp: { value: 1 }, uRot: { value: 0 }, uLod: { value: 0 }, uHdr: { value: 1 } },
+  vertexShader: `varying vec3 vDir;
+    void main() { vDir = (modelMatrix * vec4(position, 0.0)).xyz; gl_Position = projectionMatrix * viewMatrix * modelMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `uniform sampler2D uMap; uniform float uExp, uRot, uLod, uHdr; varying vec3 vDir;
+    vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+    void main() {
+      vec3 d = normalize(vDir);
+      float c = cos(uRot), s = sin(uRot);
+      d.xz = mat2(c, -s, s, c) * d.xz;
+      vec2 uv = vec2(atan(d.z, d.x) * 0.15915494 + 0.5, asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5);
+      vec3 col = textureLod(uMap, uv, uLod).rgb * uExp;
+      if (uHdr > 0.5) col = aces(col * 0.8);
+      gl_FragColor = vec4(col, 1.0);
+      #include <colorspace_fragment>
+    }`,
+});
+const bgSphere = new THREE.Mesh(new THREE.SphereGeometry(50, 64, 32), bgMat);
+bgSphere.frustumCulled = false; bgSphere.renderOrder = -1000; bgSphere.visible = false;
+scene.add(bgSphere);
+bgSphere.onBeforeRender = (r, sc, cam) => { bgSphere.position.copy(cam.position); bgSphere.updateMatrixWorld(); };
+function applyHdri() {
+  const on = !!hdriTex && hdri.show;
+  bgSphere.visible = on;
+  scene.background = on ? null : bgColor;
+  bgMat.uniforms.uExp.value = hdri.exposure;
+  bgMat.uniforms.uRot.value = THREE.MathUtils.degToRad(hdri.rotation);
+  const maxLod = hdriTex ? Math.log2(Math.max(hdriTex.image.width, hdriTex.image.height)) : 0;
+  bgMat.uniforms.uLod.value = hdri.blur * maxLod * 0.75;
+  scene.environment = hdriEnv && hdri.lighting ? hdriEnv : null;
+  material.envMapIntensity = hdri.lightAmount;
+  material.needsUpdate = true;
+  try { const { name, ...keep } = hdri; localStorage.setItem('flock.hdri', JSON.stringify(keep)); } catch {}
+}
+const bgColor = scene.background;
+// IndexedDB: 마지막 HDRI 파일 하나를 보관
+const hdriDB = () => new Promise((res, rej) => {
+  const q = indexedDB.open('spread-flock', 1);
+  q.onupgradeneeded = () => q.result.createObjectStore('files');
+  q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+});
+async function hdriStore(file) {
+  try { const db = await hdriDB(); const tx = db.transaction('files', 'readwrite');
+    file ? tx.objectStore('files').put(file, 'hdri') : tx.objectStore('files').delete('hdri'); } catch {}
+}
+async function loadHdri(file, save = true) {
+  try {
+    toast(`HDRI 불러오는 중: ${file.name}`);
+    const url = URL.createObjectURL(file);
+    let tex, isHdr = true;
+    try {
+      if (/\.exr$/i.test(file.name)) { const { EXRLoader } = await import('three/addons/loaders/EXRLoader.js'); tex = await new EXRLoader().loadAsync(url); }
+      else if (/\.hdr$/i.test(file.name)) { const { RGBELoader } = await import('three/addons/loaders/RGBELoader.js'); tex = await new RGBELoader().loadAsync(url); }
+      else { tex = await new THREE.TextureLoader().loadAsync(url); tex.colorSpace = THREE.SRGBColorSpace; isHdr = false; }
+    } finally { URL.revokeObjectURL(url); }
+    tex.mapping = THREE.EquirectangularReflectionMapping;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.generateMipmaps = true; tex.minFilter = THREE.LinearMipmapLinearFilter; tex.magFilter = THREE.LinearFilter;
+    tex.needsUpdate = true;
+    hdriTex?.dispose(); hdriEnv?.dispose();
+    hdriTex = tex;
+    hdriEnv = pmrem.fromEquirectangular(tex).texture;
+    bgMat.uniforms.uMap.value = tex; bgMat.uniforms.uHdr.value = isHdr ? 1 : 0;
+    hdri.name = file.name;
+    applyHdri();
+    if (save) hdriStore(file);
+    toast(`배경 HDRI: ${file.name}`);
+  } catch (err) {
+    console.error(err);
+    toast('HDRI를 불러오지 못했습니다 — ' + (err.message || err), true);
+  }
+}
+function clearHdri() {
+  hdriTex?.dispose(); hdriEnv?.dispose(); hdriTex = hdriEnv = null;
+  bgMat.uniforms.uMap.value = null; hdri.name = '없음';
+  applyHdri(); hdriStore(null);
+}
+const hdriInput = document.createElement('input');
+hdriInput.type = 'file'; hdriInput.accept = '.hdr,.exr,image/*'; hdriInput.style.display = 'none';
+document.body.appendChild(hdriInput);
+hdriInput.addEventListener('change', () => { const f = hdriInput.files[0]; hdriInput.value = ''; if (f) loadHdri(f); });
+const fBg = fV.addFolder('배경 HDRI (.hdr · .exr · 파노라마 이미지)');
+fBg.add({ f() { hdriInput.click(); } }, 'f').name('HDRI 불러오기 (또는 화면에 끌어다 놓기)');
+fBg.add(hdri, 'name').name('현재 파일').listen().disable();
+fBg.add(hdri, 'show').name('배경에 표시 (끄면 배경색)').onChange(applyHdri);
+fBg.add(hdri, 'exposure', 0, 4, 0.01).name('밝기 (노출)').onChange(applyHdri);
+fBg.add(hdri, 'blur', 0, 1, 0.01).name('흐림').onChange(applyHdri);
+fBg.add(hdri, 'rotation', -180, 180, 1).name('회전 (°)').onChange(applyHdri);
+fBg.add(hdri, 'lighting').name('HDRI 빛으로 개체 조명').onChange(applyHdri);
+fBg.add(hdri, 'lightAmount', 0, 3, 0.01).name('HDRI 조명 세기').onChange(applyHdri);
+fBg.add({ f: clearHdri }, 'f').name('HDRI 제거');
+// 저장된 HDRI 다시 불러오기
+(async () => { try { const db = await hdriDB(); const q = db.transaction('files').objectStore('files').get('hdri');
+  q.onsuccess = () => q.result && loadHdri(q.result, false); } catch {} })();
 
 // ---- 화면 캡쳐 (PNG) ----
 // 현재 화면을 배율만큼 더 큰 해상도로 다시 그려 저장한다. UI(패널·안내문)는 들어가지 않는다.
@@ -2016,7 +2126,7 @@ function captureScreen() {
   try {
     renderer.setPixelRatio(pr);
     renderer.setSize(innerWidth, innerHeight);
-    if (capture.transparent) { scene.background = null; renderer.setClearColor(0x000000, 0); }
+    if (capture.transparent) { scene.background = null; bgSphere.visible = false; renderer.setClearColor(0x000000, 0); }
     renderer.render(scene, camera);
     const w = renderer.domElement.width, h = renderer.domElement.height;
     const d = new Date(), z = (x) => String(x).padStart(2, '0');
@@ -2031,7 +2141,7 @@ function captureScreen() {
       toast(`캡쳐 저장: ${name} (${w}×${h})`);
     }, 'image/png');
   } finally {
-    scene.background = oldBg; renderer.setClearColor(0x000000, 1);
+    scene.background = oldBg; bgSphere.visible = !!hdriTex && hdri.show; renderer.setClearColor(0x000000, 1);
     renderer.setPixelRatio(oldPR);
     renderer.setSize(innerWidth, innerHeight);
   }
@@ -2122,7 +2232,7 @@ function frame(dt) {
   if (PROF) { prof.sim += t1 - t0; prof.inst += performance.now() - t1; prof.n++; }
 }
 if (location.search.includes('debug')) window.__flock = {
-  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, HANDS, hGrp, applyHandLandmarks, trail, trLines, layerRGB, links, lkLines,
+  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, HANDS, hGrp, applyHandLandmarks, loadHdri, hdri, applyHdri, trail, trLines, layerRGB, links, lkLines,
   // 검증용: 고정 dt로 n프레임 진행
   step(n, dt = 1 / 60) { for (let k = 0; k < n; k++) frame(dt); },
 };
