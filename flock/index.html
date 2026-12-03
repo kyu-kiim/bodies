@@ -1962,9 +1962,6 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
     ctx.stroke();
   }
   ctx.font = `${9 * dpr}px ui-monospace, Menlo, monospace`; ctx.textBaseline = 'middle';
-  // 왼쪽 위 범례
-  ctx.globalAlpha = dA(t, 0.7);
-  ctx.fillText(`FLOW FIELD ${gw}×${gh}   N=${n}`, 14 * dpr, 18 * dpr);
   ctx.globalAlpha = 1;
 }
 function drawStageHands(dt) {
