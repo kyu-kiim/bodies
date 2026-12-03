@@ -161,11 +161,14 @@ const SKY_U = {
   uSunPos: { value: new THREE.Vector2() }, uSunSize: { value: 0.2 }, uSunGlow: { value: 1 }, uCloud: { value: 0.4 }, uSkyT: { value: 0 }, uYaw: { value: 0 },
   uRes: { value: new THREE.Vector2(1, 1) }, uSkyOn: { value: 1 }, uBgLin: { value: new THREE.Color() },
   uHaze: { value: 0.6 }, uHazeN: { value: 100 }, uHazeF: { value: 300 },
+  uImg: { value: null }, uImgOn: { value: 0 }, uImgOp: { value: 0.18 }, uImgAsp: { value: 1 }, uImgScale: { value: 0.8 },
+  uImgPos: { value: new THREE.Vector2(0.5, 0.55) }, uImgLod: { value: 0 }, uImgTint: { value: 0.5 }, uImgFeather: { value: 0.08 },
 };
 // 하늘색 함수 (배경과 개체 헤이즈가 똑같은 식을 써서 경계 없이 섞임). 색은 선형 공간
 const SKY_GLSL = `
   uniform vec3 uZen, uHor, uSun, uCloudCol, uBgLin; uniform vec2 uSunPos, uRes;
   uniform float uSunSize, uSunGlow, uCloud, uSkyT, uYaw, uSkyOn;
+  uniform sampler2D uImg; uniform vec2 uImgPos; uniform float uImgOn, uImgOp, uImgAsp, uImgScale, uImgLod, uImgTint, uImgFeather;
   float skyHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
   float skyNoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
     return mix(mix(skyHash(i), skyHash(i + vec2(1, 0)), f.x), mix(skyHash(i + vec2(0, 1)), skyHash(i + vec2(1, 1)), f.x), f.y); }
@@ -186,6 +189,19 @@ const SKY_GLSL = `
     float cl = smoothstep(0.66 - uCloud * 0.3, 0.86 - uCloud * 0.3, n) * clamp(uCloud * 2.0, 0.0, 1.0);
     vec3 cc = uCloudCol * (0.8 + 0.25 * t) + uSun * exp(-r * 2.0) * 0.5 * uSunGlow;
     c = mix(c, cc, cl * 0.7);
+    // 스프레드 이미지: 화면 높이 대비 크기, 비율 유지. 가장자리는 부드럽게 사라지고 하늘색에 물들어 희미하게 비침
+    if (uImgOn > 0.5) {
+      vec2 q = (uv - uImgPos) * vec2(asp, 1.0) / uImgScale;
+      vec2 iuv = vec2(q.x / uImgAsp, q.y) + 0.5;
+      if (iuv.x > 0.0 && iuv.x < 1.0 && iuv.y > 0.0 && iuv.y < 1.0) {
+        float edge = min(min(iuv.x, 1.0 - iuv.x) * uImgAsp, min(iuv.y, 1.0 - iuv.y));
+        float e = uImgFeather > 0.0 ? smoothstep(0.0, uImgFeather, edge) : 1.0;
+        vec4 im = textureLod(uImg, iuv, uImgLod);
+        float lum = dot(im.rgb, vec3(0.299, 0.587, 0.114));
+        vec3 ic = mix(im.rgb, c * (0.45 + 1.1 * lum), uImgTint);
+        c = mix(c, ic, uImgOp * e * im.a);
+      }
+    }
     return c + (skyHash(fc + fract(uSkyT)) - 0.5) / 255.0; // 계단 무늬 방지
   }`;
 const skyMat = new THREE.ShaderMaterial({
@@ -1975,10 +1991,7 @@ function pickType(index) { pendingType = index; fileInput.click(); }
 addEventListener('dragover', (e) => e.preventDefault());
 addEventListener('drop', async (e) => {
   e.preventDefault();
-  const all = [...e.dataTransfer.files];
-  const hdr = all.find((f) => HDRI_EXT.test(f.name)); // .hdr / .exr 은 배경 HDRI로
-  if (hdr) loadHdri(hdr);
-  const files = all.filter((f) => !HDRI_EXT.test(f.name) && isImageFile(f));
+  const files = [...e.dataTransfer.files].filter(isImageFile);
   let cursor = 0;
   for (const f of files) {
     let idx = slots.findIndex((s, i) => i >= cursor && (!s.loaded || s.isDefault)); // 빈 타입·기본색 타입부터
@@ -2088,115 +2101,66 @@ fV.add(camera, 'fov', 10, 100, 1).name('카메라 원근감 (FOV)').onChange(() 
 fV.add({ f() { camera.position.copy(DEFAULT_CAM); controls.target.set(0, 0, 0); } }, 'f').name('카메라 초기화');
 
 // =====================================================================
-// 배경 HDRI: .hdr / .exr (또는 일반 파노라마 jpg·png) 파일을 버튼으로 고르거나 화면에 끌어다 놓기
-//  - 배경: 카메라를 감싸는 구에 파노라마를 그림 (회전·흐림·밝기 조절, 밝은 부분은 톤매핑으로 부드럽게)
-//  - 조명(선택): HDRI의 빛을 개체 조명에 더함. 기본은 꺼짐 → 오른쪽 위 고정 조명 그대로
-//  - 불러온 파일은 이 브라우저(IndexedDB)에 저장되어 새로고침해도 유지 (전시용)
+// 하늘 위 스프레드 이미지: 이미지를 올리면 하늘 배경에 희미하게 비침 (진하기·크기·위치·흐림·하늘색 물들이기)
+// 올린 이미지는 이 브라우저(IndexedDB)에 저장되어 새로고침해도 유지 (전시용)
 // =====================================================================
-const HDRI_EXT = /\.(hdr|exr)$/i;
-const hdri = { name: '없음', show: true, exposure: 1, blur: 0, rotation: 0, lighting: false, lightAmount: 0.6 };
-try { Object.assign(hdri, JSON.parse(localStorage.getItem('flock.hdri') || '{}'), { name: '없음' }); } catch {} // 마지막 조절값
-let hdriTex = null, hdriEnv = null;
-const pmrem = new THREE.PMREMGenerator(renderer);
-const bgMat = new THREE.ShaderMaterial({
-  side: THREE.BackSide, depthTest: false, depthWrite: false,
-  uniforms: { uMap: { value: null }, uExp: { value: 1 }, uRot: { value: 0 }, uLod: { value: 0 }, uHdr: { value: 1 } },
-  vertexShader: `varying vec3 vDir;
-    void main() { vDir = (modelMatrix * vec4(position, 0.0)).xyz; gl_Position = projectionMatrix * viewMatrix * modelMatrix * vec4(position, 1.0); }`,
-  fragmentShader: `uniform sampler2D uMap; uniform float uExp, uRot, uLod, uHdr; varying vec3 vDir;
-    vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
-    void main() {
-      vec3 d = normalize(vDir);
-      float c = cos(uRot), s = sin(uRot);
-      d.xz = mat2(c, -s, s, c) * d.xz;
-      vec2 uv = vec2(atan(d.z, d.x) * 0.15915494 + 0.5, asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5);
-      vec3 col = textureLod(uMap, uv, uLod).rgb * uExp;
-      if (uHdr > 0.5) col = aces(col * 0.8);
-      gl_FragColor = vec4(col, 1.0);
-      #include <colorspace_fragment>
-    }`,
-});
-const bgSphere = new THREE.Mesh(new THREE.SphereGeometry(50, 64, 32), bgMat);
-bgSphere.frustumCulled = false; bgSphere.renderOrder = -1000; bgSphere.visible = false;
-scene.add(bgSphere);
-bgSphere.onBeforeRender = (r, sc, cam) => { bgSphere.position.copy(cam.position); bgSphere.updateMatrixWorld(); };
-function applyHdri() {
-  const on = !!hdriTex && hdri.show;
-  bgSphere.visible = on;
-  setBgMode();
-  bgMat.uniforms.uExp.value = hdri.exposure;
-  bgMat.uniforms.uRot.value = THREE.MathUtils.degToRad(hdri.rotation);
-  const maxLod = hdriTex ? Math.log2(Math.max(hdriTex.image.width, hdriTex.image.height)) : 0;
-  bgMat.uniforms.uLod.value = hdri.blur * maxLod * 0.75;
-  scene.environment = hdriEnv && hdri.lighting ? hdriEnv : null;
-  material.envMapIntensity = hdri.lightAmount;
-  material.needsUpdate = true;
-  try { const { name, ...keep } = hdri; localStorage.setItem('flock.hdri', JSON.stringify(keep)); } catch {}
-}
 const bgColor = scene.background;
-// IndexedDB: 마지막 HDRI 파일 하나를 보관
-const hdriDB = () => new Promise((res, rej) => {
+const skyImg = { name: '없음', show: true, opacity: 0.18, scale: 0.8, x: 0.5, y: 0.55, blur: 0.15, tint: 0.5, feather: 0.08 };
+try { Object.assign(skyImg, JSON.parse(localStorage.getItem('flock.skyImg') || '{}'), { name: '없음' }); } catch {}
+let skyImgTex = null;
+function applySkyImg() {
+  const U = SKY_U;
+  U.uImgOn.value = skyImgTex && skyImg.show ? 1 : 0;
+  U.uImgOp.value = skyImg.opacity; U.uImgScale.value = skyImg.scale; U.uImgPos.value.set(skyImg.x, skyImg.y);
+  U.uImgTint.value = skyImg.tint; U.uImgFeather.value = skyImg.feather;
+  const maxLod = skyImgTex ? Math.log2(Math.max(skyImgTex.image.width, skyImgTex.image.height)) : 0;
+  U.uImgLod.value = skyImg.blur * maxLod * 0.6;
+  try { const { name, ...keep } = skyImg; localStorage.setItem('flock.skyImg', JSON.stringify(keep)); } catch {}
+}
+const fileDB = () => new Promise((res, rej) => {
   const q = indexedDB.open('spread-flock', 1);
   q.onupgradeneeded = () => q.result.createObjectStore('files');
   q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
 });
-async function hdriStore(file) {
-  try { const db = await hdriDB(); const tx = db.transaction('files', 'readwrite');
-    file ? tx.objectStore('files').put(file, 'hdri') : tx.objectStore('files').delete('hdri'); } catch {}
+async function fileStore(key, file) {
+  try { const db = await fileDB(); const tx = db.transaction('files', 'readwrite');
+    file ? tx.objectStore('files').put(file, key) : tx.objectStore('files').delete(key); } catch {}
 }
-async function loadHdri(file, save = true) {
+async function loadSkyImg(file, save = true) {
   try {
-    toast(`HDRI 불러오는 중: ${file.name}`);
     const url = URL.createObjectURL(file);
-    let tex, isHdr = true;
-    try {
-      if (/\.exr$/i.test(file.name)) { const { EXRLoader } = await import('three/addons/loaders/EXRLoader.js'); tex = await new EXRLoader().loadAsync(url); }
-      else if (/\.hdr$/i.test(file.name)) { const { RGBELoader } = await import('three/addons/loaders/RGBELoader.js'); tex = await new RGBELoader().loadAsync(url); }
-      else { tex = await new THREE.TextureLoader().loadAsync(url); tex.colorSpace = THREE.SRGBColorSpace; isHdr = false; }
-    } finally { URL.revokeObjectURL(url); }
-    tex.mapping = THREE.EquirectangularReflectionMapping;
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.generateMipmaps = true; tex.minFilter = THREE.LinearMipmapLinearFilter; tex.magFilter = THREE.LinearFilter;
+    let tex;
+    try { tex = await new THREE.TextureLoader().loadAsync(url); } finally { URL.revokeObjectURL(url); }
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = true; tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
     tex.needsUpdate = true;
-    hdriTex?.dispose(); hdriEnv?.dispose();
-    hdriTex = tex;
-    hdriEnv = pmrem.fromEquirectangular(tex).texture;
-    bgMat.uniforms.uMap.value = tex; bgMat.uniforms.uHdr.value = isHdr ? 1 : 0;
-    hdri.name = file.name;
-    applyHdri();
-    if (save) hdriStore(file);
-    toast(`배경 HDRI: ${file.name}`);
+    skyImgTex?.dispose();
+    skyImgTex = tex;
+    SKY_U.uImg.value = tex; SKY_U.uImgAsp.value = tex.image.width / tex.image.height;
+    skyImg.name = file.name || '저장된 이미지';
+    applySkyImg();
+    if (save) fileStore('skyimg', file);
+    toast(`하늘 배경 이미지: ${skyImg.name}`);
   } catch (err) {
     console.error(err);
-    toast('HDRI를 불러오지 못했습니다 — ' + (err.message || err), true);
+    toast('이미지를 불러오지 못했습니다 — ' + (err.message || err), true);
   }
 }
-function clearHdri() {
-  hdriTex?.dispose(); hdriEnv?.dispose(); hdriTex = hdriEnv = null;
-  bgMat.uniforms.uMap.value = null; hdri.name = '없음';
-  applyHdri(); hdriStore(null);
+function clearSkyImg() {
+  skyImgTex?.dispose(); skyImgTex = null; SKY_U.uImg.value = null; skyImg.name = '없음';
+  applySkyImg(); fileStore('skyimg', null);
 }
-const hdriInput = document.createElement('input');
-hdriInput.type = 'file'; hdriInput.accept = '.hdr,.exr,image/*'; hdriInput.style.display = 'none';
-document.body.appendChild(hdriInput);
-hdriInput.addEventListener('change', () => { const f = hdriInput.files[0]; hdriInput.value = ''; if (f) loadHdri(f); });
-const fBg = fV.addFolder('배경 HDRI (.hdr · .exr · 파노라마 이미지)');
-fBg.add({ f() { hdriInput.click(); } }, 'f').name('HDRI 불러오기 (또는 화면에 끌어다 놓기)');
-fBg.add(hdri, 'name').name('현재 파일').listen().disable();
-fBg.add(hdri, 'show').name('배경에 표시 (끄면 배경색)').onChange(applyHdri);
-fBg.add(hdri, 'exposure', 0, 4, 0.01).name('밝기 (노출)').onChange(applyHdri);
-fBg.add(hdri, 'blur', 0, 1, 0.01).name('흐림').onChange(applyHdri);
-fBg.add(hdri, 'rotation', -180, 180, 1).name('회전 (°)').onChange(applyHdri);
-fBg.add(hdri, 'lighting').name('HDRI 빛으로 개체 조명').onChange(applyHdri);
-fBg.add(hdri, 'lightAmount', 0, 3, 0.01).name('HDRI 조명 세기').onChange(applyHdri);
-fBg.add({ f: clearHdri }, 'f').name('HDRI 제거');
-// 배경 우선순위: HDRI(불러왔고 표시 켬) > 하늘 > 배경색
+fileStore('hdri', null); // 예전 버전에서 저장된 HDRI 정리
+const skyImgInput = document.createElement('input');
+skyImgInput.type = 'file'; skyImgInput.accept = 'image/*'; skyImgInput.style.display = 'none';
+document.body.appendChild(skyImgInput);
+skyImgInput.addEventListener('change', () => { const f = skyImgInput.files[0]; skyImgInput.value = ''; if (f) loadSkyImg(f); });
+// 배경: 하늘 (끄면 배경색)
 function setBgMode() {
-  const h = !!hdriTex && hdri.show;
-  bgSphere.visible = h;
-  skyQuad.visible = !h && sky.enabled;
-  SKY_U.uSkyOn.value = skyQuad.visible ? 1 : 0;
-  scene.background = h || skyQuad.visible ? null : bgColor;
+  skyQuad.visible = sky.enabled;
+  SKY_U.uSkyOn.value = sky.enabled ? 1 : 0;
+  scene.background = sky.enabled ? null : bgColor;
 }
 const fSky = fV.addFolder('하늘');
 const skyCtl = [];
@@ -2220,41 +2184,23 @@ skyCtl.push(
   fSky.add(sky, 'hazeFar', 0.6, 2.5, 0.01).name('헤이즈 끝 거리').onChange(applySky),
 );
 applySky();
-// 저장된 HDRI 다시 불러오기
-(async () => { try { const db = await hdriDB(); const q = db.transaction('files').objectStore('files').get('hdri');
-  q.onsuccess = () => q.result && loadHdri(q.result, false); } catch {} })();
+const fImg = fSky.addFolder('하늘 위 스프레드 이미지');
+fImg.add({ f() { skyImgInput.click(); } }, 'f').name('이미지 올리기');
+fImg.add(skyImg, 'name').name('현재 이미지').listen().disable();
+fImg.add(skyImg, 'show').name('보이기').onChange(applySkyImg);
+fImg.add(skyImg, 'opacity', 0, 1, 0.01).name('진하기 (희미하게 ↔ 선명하게)').onChange(applySkyImg);
+fImg.add(skyImg, 'tint', 0, 1, 0.01).name('하늘색으로 물들이기').onChange(applySkyImg);
+fImg.add(skyImg, 'blur', 0, 1, 0.01).name('흐림').onChange(applySkyImg);
+fImg.add(skyImg, 'scale', 0.2, 2.5, 0.01).name('크기 (화면 높이 대비)').onChange(applySkyImg);
+fImg.add(skyImg, 'x', 0, 1, 0.01).name('위치 가로').onChange(applySkyImg);
+fImg.add(skyImg, 'y', 0, 1, 0.01).name('위치 세로').onChange(applySkyImg);
+fImg.add(skyImg, 'feather', 0, 0.4, 0.01).name('가장자리 부드럽게').onChange(applySkyImg);
+fImg.add({ f: clearSkyImg }, 'f').name('이미지 제거');
+applySkyImg();
+// 저장된 하늘 이미지 다시 불러오기
+(async () => { try { const db = await fileDB(); const q = db.transaction('files').objectStore('files').get('skyimg');
+  q.onsuccess = () => q.result && loadSkyImg(q.result, false); } catch {} })();
 
-// ---- 화면 캡쳐 (PNG) ----
-// 현재 화면을 배율만큼 더 큰 해상도로 다시 그려 저장한다. UI(패널·안내문)는 들어가지 않는다.
-const capture = { scale: 2, transparent: false };
-function captureScreen() {
-  const max = renderer.capabilities.maxTextureSize || 8192;
-  const pr = Math.max(0.5, Math.min(capture.scale, max / innerWidth, max / innerHeight));
-  const oldPR = renderer.getPixelRatio();
-  const oldBg = scene.background;
-  try {
-    renderer.setPixelRatio(pr);
-    renderer.setSize(innerWidth, innerHeight);
-    if (capture.transparent) { scene.background = null; bgSphere.visible = false; skyQuad.visible = false; renderer.setClearColor(0x000000, 0); }
-    renderer.render(scene, camera);
-    const w = renderer.domElement.width, h = renderer.domElement.height;
-    const d = new Date(), z = (x) => String(x).padStart(2, '0');
-    const name = `spread-flock-${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}.png`;
-    // toBlob은 호출 시점의 화면을 잡으므로 다음 줄에서 해상도를 되돌려도 된다
-    renderer.domElement.toBlob((blob) => {
-      if (!blob) { toast('캡쳐에 실패했습니다', true); return; }
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob); a.download = name;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-      toast(`캡쳐 저장: ${name} (${w}×${h})`);
-    }, 'image/png');
-  } finally {
-    scene.background = oldBg; setBgMode(); renderer.setClearColor(0x000000, 1);
-    renderer.setPixelRatio(oldPR);
-    renderer.setSize(innerWidth, innerHeight);
-  }
-}
 // ---- 성능 (전시용 Mac mini 점검) ----
 const perfInfo = { fps: 60, cpuMs: 0, fpsText: '', cpuText: '', pixelRatio: Math.min(devicePixelRatio, 2) };
 const fP = gui.addFolder('성능');
@@ -2293,10 +2239,6 @@ fH.add(hand, 'skeleton').name('손 관절 표시 (화면)');
 fH.add(hand, 'skeletonScale', 0.3, 3, 0.05).name('손 관절 크기 (화면)');
 if (hand.enabled) startHand(); // 기본: 시작하자마자 카메라 손 인식
 
-const fCap = gui.addFolder('화면 캡쳐');
-fCap.add(capture, 'scale', { '1배 (화면 그대로)': 1, '2배': 2, '3배': 3, '4배 (인쇄용)': 4 }).name('해상도 배율');
-fCap.add(capture, 'transparent').name('배경 투명하게');
-fCap.add({ f: captureScreen }, 'f').name('📷 캡쳐 저장 (P)');
 fV.close();
 
 // =====================================================================
@@ -2305,7 +2247,6 @@ fV.close();
 addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT') return;
   if (e.key === 'h' || e.key === 'H') document.body.classList.toggle('hide-ui');
-  if (e.key === 'p' || e.key === 'P') captureScreen();
   if (e.key === 'c' || e.key === 'C') { hand.enabled = !hand.enabled; hand.enabled ? startHand() : stopHand(); gui.controllersRecursive().forEach((c) => c.updateDisplay()); }
   if (e.key === 'f' || e.key === 'F') {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
@@ -2341,7 +2282,7 @@ function frame(dt) {
   if (PROF) { prof.sim += t1 - t0; prof.inst += performance.now() - t1; prof.n++; }
 }
 if (location.search.includes('debug')) window.__flock = {
-  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, HANDS, hGrp, applyHandLandmarks, loadHdri, hdri, applyHdri, trail, trLines, layerRGB, links, lkLines,
+  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, HANDS, hGrp, applyHandLandmarks, loadSkyImg, skyImg, applySkyImg, trail, trLines, layerRGB, links, lkLines,
   // 검증용: 고정 dt로 n프레임 진행
   step(n, dt = 1 / 60) { for (let k = 0; k < n; k++) frame(dt); },
 };
