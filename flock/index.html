@@ -586,7 +586,7 @@ const hand = {
   diagramWeight: 1.6,    // 다이어그램 선 굵기 배율
   diagramHideBirds: false, // 켜면: 다이어그램 중 3D 새를 감추고 점·화살표로만 표시 (기본 끔 = 새는 그대로)
   diagramFlow: true,     // 대기의 흐름 (흐름 화살표 격자)
-  diagramArrows: true,   // 개체마다 진행 방향 화살표 (일부 개체)
+  diagramArrows: false,  // 개체마다 진행 방향 화살표 (일부 개체), 기본 끔
   skeletonScale: 0.6,    // 화면 위 관절 손 크기 (1 = 카메라 속 손 크기를 화면 높이에 맞춘 비율)
   ghost: true,           // 아무도 손을 올리지 않으면, 반투명한 '유령 손'이 대신 새떼를 조종하며 시범을 보임
   ghostIdle: 15,         // 손이 없어진 뒤 몇 초 뒤에 유령 손이 처음 나올지
@@ -610,7 +610,7 @@ const handWrap = document.createElement('div');
 handWrap.id = 'handPreview';
 handWrap.style.cssText = 'position:fixed;left:12px;bottom:12px;display:none;z-index:5';
 const handCanvas = document.createElement('canvas');
-handCanvas.style.cssText = 'display:block;border-radius:6px;opacity:.95;background:#111;transition:box-shadow .25s';
+handCanvas.style.cssText = 'display:block;border-radius:6px;opacity:.95;background:#111';
 handWrap.appendChild(handCanvas);
 const PV_SIZES = [128, 192, 256, 320, 400, 480, 640];
 let pvIdx = 3; // 기본 320px: 자기 모습이 비친다는 걸 알아챌 만큼 (거울)
@@ -736,9 +736,6 @@ function drawHandPreview(lms) {
   hctx.drawImage(handVideo, 0, 0, w, h);
   if (lm) for (const one of lm) drawSkeleton(hctx, (j) => [one[j].x * w, one[j].y * h], hand.leaderColor, 2 * s, 2.5 * s);
   hctx.restore();
-  // 손이 잡히면 미리보기 테두리가 초록으로 빛남 (내가 인식됐다는 신호)
-  const glow = lm ? `0 0 0 2px ${hand.leaderColor}, 0 0 18px ${hand.leaderColor}` : 'none';
-  if (handCanvas.style.boxShadow !== glow) handCanvas.style.boxShadow = glow;
   const msg = lm ? `손 ${hand.openText}` : hand.status === WAIT ? '' : hand.status;
   if (msg) {
     hctx.fillStyle = 'rgba(0,0,0,.55)'; hctx.fillRect(0, h - 18 * s, w, 18 * s);
