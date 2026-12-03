@@ -1847,7 +1847,7 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
   for (let j = 1; j < gh; j += 2) for (let i = 1; i < gw; i += 2) { const x = i * cs, y = j * cs; ctx.moveTo(x - cr, y); ctx.lineTo(x + cr, y); ctx.moveTo(x, y - cr); ctx.lineTo(x, y + cr); }
   ctx.stroke();
   if (hand.diagramFlow) {
-    // 흐름 화살표 격자: 무리가 있는 칸은 진하게, 빈 공기는 옅게
+    // 흐름 선 격자: 무리가 있는 칸은 진하게, 빈 공기는 옅게
     for (const dense of [false, true]) {
     ctx.globalAlpha = dA(t, (dense ? 0.4 : 0.12)); ctx.beginPath();
     for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
@@ -1855,7 +1855,7 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
       if (sp < 0.15 * dpr || (DN[c] > 0.08) !== dense) continue;
       const len = Math.min(cs * 0.85, sp * 9), ux = fx / sp, uy = fy / sp;
       const x = (i + 0.5) * cs - ux * len / 2, y = (j + 0.5) * cs - uy * len / 2, ex = x + ux * len, ey = y + uy * len;
-      ctx.moveTo(x, y); ctx.lineTo(ex, ey); arrowHead(ctx, ex, ey, ux, uy, 3.2 * dpr);
+      ctx.moveTo(x, y); ctx.lineTo(ex, ey); // 대기 흐름은 화살촉 없는 선 (개체 화살표와 구분)
     }
     ctx.stroke();
     }
