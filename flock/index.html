@@ -1335,14 +1335,14 @@ const _p = new THREE.Vector3(), _x = new THREE.Vector3(), _y = new THREE.Vector3
 // =====================================================================
 const fly = {
   on: true,
-  every: 14,     // 평균 몇 초마다 한 무리씩
+  every: 5,      // 평균 몇 초마다 한 무리씩
   max: 1,        // 동시에 최대 몇 무리
   sizeMin: 10, sizeMax: 40, // 한 무리의 개체 수: 매번 이 범위에서 무작위
   near: 0.06,    // 카메라에 가장 가까이 올 때의 거리 (카메라~무리 중심 거리 대비, 작을수록 크게 보임)
   speed: 1,      // 빠르기 배율
   sweep: true,   // 무리 전체가 주기적으로 카메라 쪽으로 몰려와 화면을 덮으며 카메라 뒤로 지나감
-  sweepEvery: 60, // 평균 몇 초마다 (손으로 조종 중일 때는 하지 않음)
-  list: [], wait: 4, sweepWait: 30,
+  sweepEvery: 15, // 평균 몇 초마다 (손으로 조종 중일 때는 하지 않음)
+  list: [], wait: 3, sweepWait: 12,
 };
 const flyIdx = new Int16Array(MAX).fill(-1), flyMem = new Int32Array(MAX);
 const _camF = new THREE.Vector3(), _s2 = new THREE.Vector3();
@@ -2297,7 +2297,7 @@ fV.add({ f() { flySpawn(); } }, 'f').name('가까이: 지금 한 무리');
 fV.add(stamp, 'on').name('웹캠 위 날짜·시간').onChange(updateStamp);
 fV.addColor(stamp, 'color').name('탐조 날짜 글자 색').onChange(updateStamp);
 fV.add(fly, 'sweep').name('무리 전체가 화면을 덮으며 지나감');
-fV.add(fly, 'sweepEvery', 15, 300, 5).name('덮기: 평균 몇 초마다');
+fV.add(fly, 'sweepEvery', 5, 300, 1).name('덮기: 평균 몇 초마다');
 fV.add({ f() { if (!fly.list.some((g) => g.kind === 'sweep')) flySweep(); } }, 'f').name('덮기: 지금');
 
 const bgColor = scene.background;
