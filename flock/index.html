@@ -580,7 +580,8 @@ const hand = {
   ring: true,            // 리더 바깥 테두리 원
   skeleton: true,        // 인식된 손을 관절 모양(점+뼈대)으로 새 화면 위에 표시
   diagram: true,         // 손으로 조종하는 동안 지금 화면 위에 '흐름 다이어그램'을 겹침 (방향·대기 흐름·리더 연결)
-  diagramInk: '#000000',
+  diagramInk: '#000000',  // 다이어그램: 새 점·화살표·글자 색
+  diagramFlowInk: '#000000', // 다이어그램: 대기 흐름 선·격자 색
   diagramStrength: 1.8,  // 다이어그램 선 진하기 (투명도 배율)
   diagramWeight: 1.6,    // 다이어그램 선 굵기 배율
   diagramHideBirds: true, // 다이어그램이 켜지면 3D 새를 감추고 점·화살표로만 표시
@@ -1338,9 +1339,12 @@ const fly = {
   sizeMin: 10, sizeMax: 40, // 한 무리의 개체 수: 매번 이 범위에서 무작위
   near: 0.06,    // 카메라에 가장 가까이 올 때의 거리 (카메라~무리 중심 거리 대비, 작을수록 크게 보임)
   speed: 1,      // 빠르기 배율
-  list: [], wait: 4,
+  sweep: true,   // 무리 전체가 주기적으로 카메라 쪽으로 몰려와 화면을 덮으며 카메라 뒤로 지나감
+  sweepEvery: 60, // 평균 몇 초마다 (손으로 조종 중일 때는 하지 않음)
+  list: [], wait: 4, sweepWait: 30,
 };
-const flyIdx = new Int16Array(MAX).fill(-1), flyMem = new Int16Array(MAX);
+const flyIdx = new Int16Array(MAX).fill(-1), flyMem = new Int32Array(MAX);
+const _camF = new THREE.Vector3(), _s2 = new THREE.Vector3();
 const _fv = new THREE.Vector3(), _fw = new THREE.Vector3(), _fb = [0, 0, 0];
 const camPt = (x, y, d) => camera.localToWorld(new THREE.Vector3(x, y, -d)); // 카메라 앞 d 거리, 화면 기준 x·y
 function flySpawn(kind) {
@@ -1412,15 +1416,56 @@ function flySpawn(kind) {
   mem.forEach((i, j) => { flyIdx[i] = gi; flyMem[i] = j; });
   fly.list.push(g);
 }
+// 무리 전체가 카메라를 덮으며 뒤로 지나가기: 무리 → 카메라 정면으로 몰려옴(화면을 덮음) → 카메라 뒤 →
+// 뒤에서 옆으로 크게 돌아 화면 밖 옆쪽 → 다시 무리 자리로 흘러 들어감. 앞쪽 개체가 먼저, 뒤쪽이 늦게 (흐르는 띠)
+function flySweep() {
+  const n = params.count; if (n < 20) return;
+  const a = mesh.instanceMatrix.array, mem = [];
+  for (let i = 0; i < n; i++) if (flyIdx[i] < 0 && i !== HANDS[0].leader && i !== HANDS[1].leader) mem.push(i);
+  if (mem.length < 10) return;
+  let cx = 0, cy = 0, cz = 0;
+  for (const i of mem) { cx += a[i * 16 + 12]; cy += a[i * 16 + 13]; cz += a[i * 16 + 14]; }
+  cx /= mem.length; cy /= mem.length; cz /= mem.length;
+  camera.updateMatrixWorld();
+  const c0 = new THREE.Vector3(cx, cy, cz), toCam = camera.position.clone().sub(c0).normalize();
+  const offs = new Float32Array(mem.length * 3), lag = new Float32Array(mem.length);
+  let rad = 0;
+  mem.forEach((i, j) => { const o = j * 3; offs[o] = a[i * 16 + 12] - cx; offs[o + 1] = a[i * 16 + 13] - cy; offs[o + 2] = a[i * 16 + 14] - cz; rad = Math.max(rad, Math.hypot(offs[o], offs[o + 1], offs[o + 2])); });
+  mem.forEach((i, j) => { const o = j * 3, pr = offs[o] * toCam.x + offs[o + 1] * toCam.y + offs[o + 2] * toCam.z;
+    lag[j] = THREE.MathUtils.clamp((rad - pr) / (2 * (rad || 1)), 0, 1) * 0.85 + Math.random() * 0.15; });
+  const D = camDist(), tH = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)), A = camera.aspect;
+  const side = Math.random() < 0.5 ? -1 : 1, d4 = D * 0.4;
+  const P = [c0,
+    camPt(0, D * 0.03, D * 0.45),                         // 카메라 정면으로 몰려옴
+    camPt(side * D * 0.05, 0, -D * 0.15),                 // 카메라를 지나 뒤로
+    camPt(side * D * 0.3, D * 0.08, -D * 0.2),            // 뒤에서 옆으로 돎 (안 보임)
+    camPt(side * d4 * tH * A * 1.7, D * 0.05, d4),        // 화면 밖 옆쪽, 다시 앞으로
+    c0.clone()];                                          // 무리 자리로 흘러 들어감
+  const g = { kind: 'sweep', mem, offs, lag, lagK: 0.3, P, lut: flyLUT(P), t: 0, dur: (16 + Math.random() * 4) / Math.max(0.2, fly.speed), comp: 0.6 };
+  const gi = fly.list.length;
+  mem.forEach((i, j) => { flyIdx[i] = gi; flyMem[i] = j; });
+  fly.list.push(g);
+}
+const flyEnd = (g) => 1.02 + (g.lagK || 0.1);
 function flyUpdate(dt) {
-  if (fly.on && fly.list.length < fly.max && params.count >= 20) {
+  const sweeping = fly.list.some((g) => g.kind === 'sweep');
+  if (fly.on && fly.list.filter((g) => g.kind !== 'sweep').length < fly.max && params.count >= 20 && !sweeping) {
     fly.wait -= dt;
     if (fly.wait <= 0) { flySpawn(); fly.wait = fly.every * (0.6 + Math.random() * 0.8); }
   }
+  if (fly.on && fly.sweep && !sweeping && !handIsActive()) {
+    fly.sweepWait -= dt;
+    if (fly.sweepWait <= 0) { flySweep(); fly.sweepWait = fly.sweepEvery * (0.7 + Math.random() * 0.6); }
+  }
+  camera.getWorldDirection(_camF);
   let changed = false;
-  for (const g of fly.list) { g.t += dt / g.dur; if (g.t >= 1.12) changed = true; } // 늦게 따라오는 개체까지 끝나도록 조금 더
+  for (const g of fly.list) {
+    // 덮는 중에 손이 들어오면 빨리 마무리
+    g.t += dt / g.dur * (g.kind === 'sweep' && handIsActive() ? 3 : 1);
+    if (g.t >= flyEnd(g)) changed = true; // 늦게 따라오는 개체까지 끝나도록 조금 더
+  }
   if (changed || (!fly.on && fly.list.length)) {
-    fly.list = fly.list.filter((g) => fly.on && g.t < 1.12);
+    fly.list = fly.list.filter((g) => fly.on && g.t < flyEnd(g));
     flyIdx.fill(-1); fly.list.forEach((g, gi) => g.mem.forEach((i, j) => { if (i < params.count) { flyIdx[i] = gi; flyMem[i] = j; } }));
   }
 }
@@ -1452,32 +1497,39 @@ function arcU(L, t) { // 거리 비율 t → 곡선 매개변수 u
 const _fq = new THREE.Quaternion(), _fm = new THREE.Matrix4(), _fx = new THREE.Vector3(), _fy = new THREE.Vector3(), _fz = new THREE.Vector3();
 // 작은 무리 개체의 보이는 위치·방향. p = 시뮬레이션 자리(들어올 때 world), 결과도 p에
 function flyPose(i, p, q) {
-  const g = fly.list[flyIdx[i]]; if (!g) return;
-  const j = flyMem[i], o = j * 3;
-  const tj = g.t - g.lag[j] * 0.1; // 개체마다 조금씩 늦게
+  const g = fly.list[flyIdx[i]]; if (!g) return 1;
+  const j = flyMem[i], o = j * 3, sweep = g.kind === 'sweep';
+  const tj = g.t - g.lag[j] * (g.lagK || 0.1); // 개체마다 조금씩 늦게
   // 실제 자리 ↔ 비행 경로 섞기: 처음 12%와 마지막 18%에서 부드럽게
   // ('in'은 화면 밖에서 시작하므로 처음부터 경로 위, 합류할 때만 섞음)
   const w = (g.kind === 'in' ? 1 : THREE.MathUtils.smoothstep(tj, 0, 0.12)) * (1 - THREE.MathUtils.smoothstep(tj, g.kind === 'in' ? 0.72 : 0.82, 1));
-  if (w <= 0) return;
+  if (w <= 0) return 1;
   // 가까이 올 때는 무리가 조금 모이도록 (그래도 원근 때문에 넓게 퍼져 보임)
   const comp = THREE.MathUtils.lerp(1, g.comp, Math.sin(Math.PI * THREE.MathUtils.clamp(tj, 0, 1)));
   const wob = Math.sin(simT * 1.7 + j * 2.3) * 0.15;
   flyPath(_fv, g.P, arcU(g.lut, tj));
   // 카메라에 가까울수록 무리 폭을 줄임 → 가까이서도 화면을 덮지 않고, 화면 밖 출발점에서 일부가 화면 안에 '툭' 생기지 않음
-  _fw.copy(_fv); camera.worldToLocal(_fw);
-  const dS = THREE.MathUtils.clamp(-_fw.z / (camDist() * 0.6), 0.12, 1);
+  // (무리 전체가 덮을 때는 줄이지 않음: 카메라 주위를 넓게 감싸며 지나가야 화면을 덮음)
+  let dS = 1;
+  if (!sweep) { _fw.copy(_fv); camera.worldToLocal(_fw); dS = THREE.MathUtils.clamp(-_fw.z / (camDist() * 0.6), 0.12, 1); }
   const cS = comp * dS;
   _fv.x += g.offs[o] * cS * (1 + wob); _fv.y += g.offs[o + 1] * cS; _fv.z += g.offs[o + 2] * cS * (1 - wob);
   flyPath(_fw, g.P, arcU(g.lut, tj + 0.01));
   _fw.x += g.offs[o] * cS * (1 + wob); _fw.y += g.offs[o + 1] * cS; _fw.z += g.offs[o + 2] * cS * (1 - wob);
   // 카메라에 너무 붙거나 뒤로 넘어가지 않게: 카메라 앞 깊이를 최소값 이상으로
-  const minD = camDist() * fly.near * 0.7;
-  for (const v of [_fv, _fw]) { camera.worldToLocal(v); if (-v.z < minD) v.z = -minD; camera.localToWorld(v); }
+  if (!sweep) { // (덮을 때는 카메라 뒤로 넘어가야 하므로 제외)
+    const minD = camDist() * fly.near * 0.7;
+    for (const v of [_fv, _fw]) { camera.worldToLocal(v); if (-v.z < minD) v.z = -minD; camera.localToWorld(v); }
+  }
   p.lerp(_fv, w);
-  _fz.subVectors(_fv, _fw); if (_fz.lengthSq() < 1e-12) return; _fz.normalize(); // z = −진행 방향
+  // 렌즈에 거의 닿는 개체는 작게 (한 장이 화면을 통째로 가리지 않게)
+  const dep = (p.x - camera.position.x) * _camF.x + (p.y - camera.position.y) * _camF.y + (p.z - camera.position.z) * _camF.z;
+  const m = dep > 0 ? THREE.MathUtils.clamp(dep / (camDist() * 0.025), 0.2, 1) : 1;
+  _fz.subVectors(_fv, _fw); if (_fz.lengthSq() < 1e-12) return m; _fz.normalize(); // z = −진행 방향
   _fx.set(0, 1, 0).cross(_fz).normalize(); _fy.crossVectors(_fz, _fx);
   _fm.makeBasis(_fx, _fy, _fz); _fq.setFromRotationMatrix(_fm);
   q.slerp(_fq, 0.3 * w);
+  return m;
 }
 
 function updateInstances(dt) {
@@ -1533,8 +1585,8 @@ function updateInstances(dt) {
 
     const lx = (P[i3] - hx) * wpp, ly = (P[i3 + 1] - hy) * wpp, lz = (P[i3 + 2] - hz) * wpp;
     _p.set(rx(lx, ly, lz) + SIM_C.x, ry(lx, ly, lz) + SIM_C.y, rz(lx, ly, lz) + SIM_C.z);
-    if (flyIdx[i] >= 0) flyPose(i, _p, quat[i]);
-    _m.compose(_p, quat[i], _s);
+    const fm = flyIdx[i] >= 0 ? flyPose(i, _p, quat[i]) : 1;
+    _m.compose(_p, quat[i], fm === 1 ? _s : _s2.copy(_s).multiplyScalar(fm));
     _m.toArray(arr, i * 16);
 
     // 날갯짓: 상승·가속할수록 크고 빠르게, 하강할 때는 작게(활공)
@@ -1786,7 +1838,7 @@ let stageDirty = false;
 //  - 개체 = 작은 점, 일부는 진행 방향 화살표
 //  - 대기의 흐름 = 무리의 화면 속 속도를 격자에 모은 흐름장 → 흐름 화살표
 // =====================================================================
-const diag = { t: 0, init: false };
+const diag = { t: 0, init: false, hp: [0, 1].map(() => ({ x: 0, y: 0, vx: 0, vy: 0, ok: false })) };
 const DSX = new Float32Array(MAX), DSY = new Float32Array(MAX), DVX = new Float32Array(MAX), DVY = new Float32Array(MAX), DOK = new Uint8Array(MAX);
 const _dgM = new THREE.Matrix4();
 let DGW = 0, DGH = 0, DF = null, DN = null, DSum = null;
@@ -1830,28 +1882,63 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
     else { DF[c * 2] *= 0.985; DF[c * 2 + 1] *= 0.985; }
     DN[c] += (Math.min(1, cnt / 12) - DN[c]) * 0.1;
   }
+  // 손의 움직임 → 화면 전체 공기를 끌고 감 (손 가까울수록 강하게, 멀어도 조금은)
+  const R2 = (Math.max(W, Hh) * 0.45) ** 2;
+  for (let k = 0; k < 2; k++) {
+    const Hk = HANDS[k], hp = diag.hp[k];
+    if (!handOnK(k)) { hp.ok = false; continue; }
+    const hx = (Hk.nx + 1) / 2 * W, hy = (1 - Hk.ny) / 2 * Hh;
+    if (hp.ok) {
+      const vx = hx - hp.x, vy = hy - hp.y;
+      hp.vx += (vx - hp.vx) * 0.25; hp.vy += (vy - hp.vy) * 0.25;
+      for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
+        const c = j * gw + i, dx = (i + 0.5) * cs - hx, dy = (j + 0.5) * cs - hy;
+        const f = 0.06 * (0.15 + 0.85 * Math.exp(-(dx * dx + dy * dy) / R2));
+        DF[c * 2] += hp.vx * f; DF[c * 2 + 1] += hp.vy * f;
+      }
+    }
+    hp.x = hx; hp.y = hy; hp.ok = true;
+  }
+  // 빈 공기로 흐름 퍼뜨리기 (이웃 칸 평균으로 몇 번 번짐) + 전체 평균 흐름 → 화면 전체에 흐름 선이 깔림
+  let mx = 0, my = 0, mw = 0;
+  for (let c = 0; c < gw * gh; c++) { const w = DN[c] + 0.02; mx += DF[c * 2] * w; my += DF[c * 2 + 1] * w; mw += w; }
+  mx /= mw; my /= mw;
+  for (let pass = 0; pass < 2; pass++) for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
+    const c = j * gw + i, keep = Math.min(1, DN[c] * 2.5);
+    if (keep > 0.98) continue;
+    let ax = 0, ay = 0, an = 0;
+    if (i > 0) { ax += DF[(c - 1) * 2]; ay += DF[(c - 1) * 2 + 1]; an++; }
+    if (i < gw - 1) { ax += DF[(c + 1) * 2]; ay += DF[(c + 1) * 2 + 1]; an++; }
+    if (j > 0) { ax += DF[(c - gw) * 2]; ay += DF[(c - gw) * 2 + 1]; an++; }
+    if (j < gh - 1) { ax += DF[(c + gw) * 2]; ay += DF[(c + gw) * 2 + 1]; an++; }
+    const k2 = 0.35 * (1 - keep);
+    DF[c * 2] += ((ax / an) * 0.97 + mx * 0.03 - DF[c * 2]) * k2;
+    DF[c * 2 + 1] += ((ay / an) * 0.97 + my * 0.03 - DF[c * 2 + 1]) * k2;
+  }
   const ink = hand.diagramInk;
   ctx.strokeStyle = ink; ctx.fillStyle = ink; ctx.lineCap = 'butt';
   const lw = Math.max(1, dpr * 0.8) * hand.diagramWeight;
   // 격자 십자 표시 (빈 공기)
+  ctx.strokeStyle = hand.diagramFlowInk;
   ctx.globalAlpha = dA(t, 0.14); ctx.lineWidth = lw; ctx.beginPath();
   const cr = 2.5 * dpr;
   for (let j = 1; j < gh; j += 2) for (let i = 1; i < gw; i += 2) { const x = i * cs, y = j * cs; ctx.moveTo(x - cr, y); ctx.lineTo(x + cr, y); ctx.moveTo(x, y - cr); ctx.lineTo(x, y + cr); }
   ctx.stroke();
   if (hand.diagramFlow) {
-    // 흐름 선 격자: 무리가 있는 칸은 진하게, 빈 공기는 옅게
+    // 흐름 선 격자: 화면 전체에 깔림. 무리가 있는 칸은 진하게, 빈 공기는 조금 옅게
     for (const dense of [false, true]) {
-    ctx.globalAlpha = dA(t, (dense ? 0.4 : 0.12)); ctx.beginPath();
+    ctx.globalAlpha = dA(t, (dense ? 0.45 : 0.24)); ctx.beginPath();
     for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
       const c = j * gw + i, fx = DF[c * 2], fy = DF[c * 2 + 1], sp = Math.hypot(fx, fy);
-      if (sp < 0.15 * dpr || (DN[c] > 0.08) !== dense) continue;
-      const len = Math.min(cs * 0.85, sp * 9), ux = fx / sp, uy = fy / sp;
+      if (sp < 0.01 * dpr || (DN[c] > 0.08) !== dense) continue;
+      const len = THREE.MathUtils.clamp(sp * 9, cs * 0.3, cs * 0.85), ux = fx / sp, uy = fy / sp;
       const x = (i + 0.5) * cs - ux * len / 2, y = (j + 0.5) * cs - uy * len / 2, ex = x + ux * len, ey = y + uy * len;
       ctx.moveTo(x, y); ctx.lineTo(ex, ey); // 대기 흐름은 화살촉 없는 선 (개체 화살표와 구분)
     }
     ctx.stroke();
     }
   }
+  ctx.strokeStyle = ink;
   // 개체: 작은 점
   ctx.globalAlpha = dA(t, 0.55);
   const ds = Math.max(2, 2.2 * dpr);
@@ -2203,6 +2290,9 @@ fV.add(fly, 'max', 1, 4, 1).name('가까이: 동시에 최대 몇 무리');
 fV.add(fly, 'near', 0.05, 0.6, 0.01).name('가까이: 거리 (작을수록 크게)');
 fV.add(fly, 'speed', 0.3, 3, 0.05).name('가까이: 빠르기');
 fV.add({ f() { flySpawn(); } }, 'f').name('가까이: 지금 한 무리');
+fV.add(fly, 'sweep').name('무리 전체가 화면을 덮으며 지나감');
+fV.add(fly, 'sweepEvery', 15, 300, 5).name('덮기: 평균 몇 초마다');
+fV.add({ f() { if (!fly.list.some((g) => g.kind === 'sweep')) flySweep(); } }, 'f').name('덮기: 지금');
 
 const bgColor = scene.background;
 try { indexedDB.deleteDatabase('spread-flock'); localStorage.removeItem('flock.skyImg'); } catch {} // 예전 버전의 배경 이미지·HDRI 정리
@@ -2268,7 +2358,8 @@ fH.add(hand, 'skeleton').name('손 관절 표시 (화면)');
 fH.add(hand, 'diagram').name('손 조종 시 흐름 다이어그램 화면');
 fH.add(hand, 'diagramFlow').name('다이어그램: 대기의 흐름');
 fH.add(hand, 'diagramArrows').name('다이어그램: 개체 방향 화살표');
-fH.addColor(hand, 'diagramInk').name('다이어그램 선 색');
+fH.addColor(hand, 'diagramInk').name('다이어그램: 새·글자 색');
+fH.addColor(hand, 'diagramFlowInk').name('다이어그램: 대기 흐름 선 색');
 fH.add(hand, 'diagramStrength', 0.5, 4, 0.1).name('다이어그램 선 진하기');
 fH.add(hand, 'diagramWeight', 0.5, 4, 0.1).name('다이어그램 선 굵기');
 fH.add(hand, 'diagramHideBirds').name('다이어그램: 새를 점으로만');
@@ -2326,7 +2417,7 @@ function frame(dt) {
   if (PROF) { prof.sim += t1 - t0; prof.inst += performance.now() - t1; prof.n++; }
 }
 if (location.search.includes('debug')) window.__flock = {
-  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, HANDS, hGrp, applyHandLandmarks, fly, flySpawn, ghost, noteRealHand, getCatch: () => catchP, layerRGB, links, lkLines,
+  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, HANDS, hGrp, applyHandLandmarks, fly, flySpawn, flySweep, ghost, noteRealHand, getCatch: () => catchP, layerRGB, links, lkLines,
   // 검증용: 고정 dt로 n프레임 진행
   step(n, dt = 1 / 60) { for (let k = 0; k < n; k++) frame(dt); },
 };
