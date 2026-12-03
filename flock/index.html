@@ -1407,7 +1407,7 @@ function flySpawn(kind) {
     camPt(-sE * sc(dE)[0] * 0.35, -up * 0.3 * sc(dE)[1], dE),     // 다시 깊은 곳
     c0.clone()];                                                    // 합류 (마지막엔 각자 실제 자리와 섞임)
   }
-  const g = { kind, mem, offs, lag, P, t: 0, dur: (kind === 'in' ? 7 + Math.random() * 3 : 12 + Math.random() * 3) / Math.max(0.2, fly.speed), comp: 0.85 };
+  const g = { kind, mem, offs, lag, P, lut: flyLUT(P), t: 0, dur: (kind === 'in' ? 7 + Math.random() * 3 : 12 + Math.random() * 3) / Math.max(0.2, fly.speed), comp: 0.85 };
   const gi = fly.list.length;
   mem.forEach((i, j) => { flyIdx[i] = gi; flyMem[i] = j; });
   fly.list.push(g);
@@ -1433,6 +1433,22 @@ function flyPath(out, P, t) {
   const f = (a, b, c, d) => 0.5 * (2 * b + (-a + c) * u + (2 * a - 5 * b + 4 * c - d) * u2 + (-a + 3 * b - 3 * c + d) * u3);
   return out.set(f(p0.x, p1.x, p2.x, p3.x), f(p0.y, p1.y, p2.y, p3.y), f(p0.z, p1.z, p2.z, p3.z));
 }
+// 곡선의 길이표: 구간마다 길이가 크게 달라도(카메라 앞 구간은 짧음) 일정한 빠르기로 지나가게 (안 그러면 가까이서 멈춘 듯 느려짐)
+const FLY_LUT = 256, _fl = new THREE.Vector3(), _fl2 = new THREE.Vector3();
+function flyLUT(P) {
+  const L = new Float32Array(FLY_LUT + 1);
+  flyPath(_fl, P, 0);
+  for (let k = 1; k <= FLY_LUT; k++) { flyPath(_fl2, P, k / FLY_LUT); L[k] = L[k - 1] + _fl.distanceTo(_fl2); _fl.copy(_fl2); }
+  return L;
+}
+function arcU(L, t) { // 거리 비율 t → 곡선 매개변수 u
+  t = THREE.MathUtils.clamp(t, 0, 1);
+  const target = t * L[FLY_LUT];
+  let lo = 0, hi = FLY_LUT;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (L[m] < target) lo = m; else hi = m; }
+  const seg = L[hi] - L[lo] || 1;
+  return (lo + (target - L[lo]) / seg) / FLY_LUT;
+}
 const _fq = new THREE.Quaternion(), _fm = new THREE.Matrix4(), _fx = new THREE.Vector3(), _fy = new THREE.Vector3(), _fz = new THREE.Vector3();
 // 작은 무리 개체의 보이는 위치·방향. p = 시뮬레이션 자리(들어올 때 world), 결과도 p에
 function flyPose(i, p, q) {
@@ -1446,13 +1462,13 @@ function flyPose(i, p, q) {
   // 가까이 올 때는 무리가 조금 모이도록 (그래도 원근 때문에 넓게 퍼져 보임)
   const comp = THREE.MathUtils.lerp(1, g.comp, Math.sin(Math.PI * THREE.MathUtils.clamp(tj, 0, 1)));
   const wob = Math.sin(simT * 1.7 + j * 2.3) * 0.15;
-  flyPath(_fv, g.P, tj);
+  flyPath(_fv, g.P, arcU(g.lut, tj));
   // 카메라에 가까울수록 무리 폭을 줄임 → 가까이서도 화면을 덮지 않고, 화면 밖 출발점에서 일부가 화면 안에 '툭' 생기지 않음
   _fw.copy(_fv); camera.worldToLocal(_fw);
   const dS = THREE.MathUtils.clamp(-_fw.z / (camDist() * 0.6), 0.12, 1);
   const cS = comp * dS;
   _fv.x += g.offs[o] * cS * (1 + wob); _fv.y += g.offs[o + 1] * cS; _fv.z += g.offs[o + 2] * cS * (1 - wob);
-  flyPath(_fw, g.P, tj + 0.01);
+  flyPath(_fw, g.P, arcU(g.lut, tj + 0.01));
   _fw.x += g.offs[o] * cS * (1 + wob); _fw.y += g.offs[o + 1] * cS; _fw.z += g.offs[o + 2] * cS * (1 - wob);
   // 카메라에 너무 붙거나 뒤로 넘어가지 않게: 카메라 앞 깊이를 최소값 이상으로
   const minD = camDist() * fly.near * 0.7;
