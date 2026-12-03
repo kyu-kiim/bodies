@@ -1842,7 +1842,7 @@ function updateStamp() {
   stampEl.style.color = stamp.color;
   const p = Object.fromEntries(_kst.formatToParts(new Date()).map((x) => [x.type, x.value]));
   const wd = _kstDay[_kstEn.indexOf(p.weekday)] ?? '';
-  stampEl.textContent = `탐조 기록 · BIRD OBSERVATION\n${p.year}.${p.month}.${p.day} (${wd})  ${p.hour}:${p.minute}:${p.second} KST`;
+  stampEl.textContent = `${p.year}.${p.month}.${p.day} (${wd})  ${p.hour}:${p.minute}:${p.second} KST`;
 }
 updateStamp(); setInterval(updateStamp, 1000);
 document.body.appendChild(stageCv);
@@ -1960,7 +1960,7 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
   ctx.font = `${9 * dpr}px ui-monospace, Menlo, monospace`; ctx.textBaseline = 'middle';
   // 왼쪽 위 범례
   ctx.globalAlpha = dA(t, 0.7);
-  ctx.fillText(`FLOW FIELD ${gw}×${gh}   N=${n}`, 14 * dpr, (stamp.on ? 56 : 18) * dpr); // 탐조 기록 아래
+  ctx.fillText(`FLOW FIELD ${gw}×${gh}   N=${n}`, 14 * dpr, (stamp.on ? 40 : 18) * dpr); // 날짜·시간 아래
   ctx.globalAlpha = 1;
 }
 function drawStageHands(dt) {
