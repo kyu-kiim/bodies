@@ -1335,7 +1335,7 @@ const fly = {
   on: true,
   every: 14,     // 평균 몇 초마다 한 무리씩
   max: 1,        // 동시에 최대 몇 무리
-  size: 60,      // 한 무리의 개체 수
+  sizeMin: 10, sizeMax: 40, // 한 무리의 개체 수: 매번 이 범위에서 무작위
   near: 0.06,    // 카메라에 가장 가까이 올 때의 거리 (카메라~무리 중심 거리 대비, 작을수록 크게 보임)
   speed: 1,      // 빠르기 배율
   list: [], wait: 4,
@@ -1345,7 +1345,7 @@ const _fv = new THREE.Vector3(), _fw = new THREE.Vector3(), _fb = [0, 0, 0];
 const camPt = (x, y, d) => camera.localToWorld(new THREE.Vector3(x, y, -d)); // 카메라 앞 d 거리, 화면 기준 x·y
 function flySpawn(kind) {
   kind = kind || (Math.random() < 0.5 ? 'in' : 'out'); // in = 화면 밖에서 카메라 앞을 지나 무리에 합류, out = 무리에서 나와 다가왔다 돌아감
-  const n = params.count, K = Math.min(Math.round(fly.size), n >> 2, 400);
+  const n = params.count, K = Math.min(fly.sizeMin + Math.floor(Math.random() * (fly.sizeMax - fly.sizeMin + 1)), n >> 2, 400);
   if (K < 3) return;
   let seed = -1;
   for (let k = 0; k < 30 && seed < 0; k++) { const c = (Math.random() * n) | 0; if (flyIdx[c] < 0) seed = c; }
@@ -2184,7 +2184,6 @@ fV.add({ f() { camera.position.copy(DEFAULT_CAM); controls.target.set(0, 0, 0); 
 fV.add(fly, 'on').name('가까이 오는 작은 무리');
 fV.add(fly, 'every', 3, 90, 1).name('가까이: 평균 몇 초마다');
 fV.add(fly, 'max', 1, 4, 1).name('가까이: 동시에 최대 몇 무리');
-fV.add(fly, 'size', 5, 300, 5).name('가까이: 한 무리 개체 수');
 fV.add(fly, 'near', 0.05, 0.6, 0.01).name('가까이: 거리 (작을수록 크게)');
 fV.add(fly, 'speed', 0.3, 3, 0.05).name('가까이: 빠르기');
 fV.add({ f() { flySpawn(); } }, 'f').name('가까이: 지금 한 무리');
