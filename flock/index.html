@@ -462,19 +462,62 @@ const hand = {
   leaderColor: '#2bff6e',// 연결선·리더 원 색 (네온 그린 하나로 통일)
   ringRadius: 9,         // 리더 원 반지름 (px, 고정)
   ring: true,            // 리더 바깥 테두리 원
+  skeleton: true,        // 인식된 손을 관절 모양(점+뼈대)으로 새 화면 위에 표시
+  skeletonScale: 0.6,    // 화면 위 관절 손 크기 (1 = 카메라 속 손 크기를 화면 높이에 맞춘 비율)
 };
+const WAIT = '대기 중'; // 손이 없을 때 상태 (미리보기에는 글자를 띄우지 않음)
 // 손마다 상태 (최대 2개). 0번 = 왼손, 1번 = 오른손 (미디어파이프의 좌우 판별, 겹치면 가까운 쪽)
 const HTN = 96; // 리더 위치 기록 (약 1.6초)
 const mkHand = () => ({ active: false, lastSeen: -1e9, nx: 0, ny: 0, open: 0.5, openText: '-', leader: -1,
-  ndc: new THREE.Vector2(), tx: 0, ty: 0, tz: 0, HT: new Float64Array(HTN * 3), head: 0, fill: 0, lastLeader: -1 });
+  ndc: new THREE.Vector2(), tx: 0, ty: 0, tz: 0, lm: new Float32Array(42), lx: 0.5, ly: 0.5, skOp: 0, HT: new Float64Array(HTN * 3), head: 0, fill: 0, lastLeader: -1 });
 const HANDS = [mkHand(), mkHand()];
 const handOnK = (k, now = performance.now()) => HANDS[k].active && now - HANDS[k].lastSeen < 500;
 let handLM = null, handVideo = null, handStream = null, handLastT = -1;
+// 왼쪽 아래 웹캠 미리보기 + 크기 조절 버튼 (− / +), 크기는 이 브라우저에 기억
+const handWrap = document.createElement('div');
+handWrap.id = 'handPreview';
+handWrap.style.cssText = 'position:fixed;left:12px;bottom:12px;display:none;z-index:5';
 const handCanvas = document.createElement('canvas');
-handCanvas.id = 'handPreview'; handCanvas.width = 192; handCanvas.height = 144;
-handCanvas.style.cssText = 'position:fixed;left:12px;bottom:12px;width:192px;height:144px;border-radius:6px;opacity:.85;display:none;z-index:5;background:#111';
-document.body.appendChild(handCanvas);
+handCanvas.style.cssText = 'display:block;border-radius:6px;opacity:.85;background:#111';
+handWrap.appendChild(handCanvas);
+const PV_SIZES = [128, 192, 256, 320, 400, 480, 640];
+let pvIdx = 1;
+try { const v = +localStorage.getItem('flock.previewSize'); if (v >= 0 && v < PV_SIZES.length && localStorage.getItem('flock.previewSize') !== null) pvIdx = v; } catch {}
+function setPreviewSize(i) {
+  pvIdx = THREE.MathUtils.clamp(i, 0, PV_SIZES.length - 1);
+  const w = PV_SIZES[pvIdx], h = Math.round(w * 0.75), dpr = Math.min(2, devicePixelRatio || 1);
+  handCanvas.style.width = w + 'px'; handCanvas.style.height = h + 'px';
+  handCanvas.width = Math.round(w * dpr); handCanvas.height = Math.round(h * dpr);
+  try { localStorage.setItem('flock.previewSize', String(pvIdx)); } catch {}
+}
+const pvBar = document.createElement('div');
+pvBar.style.cssText = 'position:absolute;top:4px;right:4px;display:flex;gap:4px;opacity:.45;transition:opacity .2s';
+handWrap.addEventListener('pointerenter', () => (pvBar.style.opacity = '1'));
+handWrap.addEventListener('pointerleave', () => (pvBar.style.opacity = '.45'));
+for (const [txt, d, tip] of [['−', -1, '미리보기 작게'], ['+', 1, '미리보기 크게']]) {
+  const b = document.createElement('button');
+  b.textContent = txt; b.title = tip; b.setAttribute('aria-label', tip);
+  b.style.cssText = 'width:24px;height:24px;padding:0;border:0;border-radius:4px;background:rgba(0,0,0,.6);color:#fff;font:16px/24px sans-serif;cursor:pointer';
+  b.addEventListener('click', (e) => { e.stopPropagation(); setPreviewSize(pvIdx + d); });
+  pvBar.appendChild(b);
+}
+handWrap.appendChild(pvBar);
+document.body.appendChild(handWrap);
+setPreviewSize(pvIdx);
 const hctx = handCanvas.getContext('2d');
+// 미디어파이프 손 관절 연결 (21점)
+const HAND_BONES = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [0, 17], [17, 18], [18, 19], [19, 20]];
+// 관절 손 그리기 (pt(j) → [x, y] px)
+// 뼈대 = 리더 색 선, 관절 = 흰 점 + 리더 색 테두리 (미디어파이프 관절 그림처럼)
+function drawSkeleton(ctx, pt, col, lw, r) {
+  ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath();
+  for (const [a, b] of HAND_BONES) { const A = pt(a), B = pt(b); ctx.moveTo(A[0], A[1]); ctx.lineTo(B[0], B[1]); }
+  ctx.stroke();
+  ctx.fillStyle = '#fff'; ctx.lineWidth = Math.max(1, lw * 0.8);
+  for (let j = 0; j < 21; j++) { const A = pt(j); ctx.beginPath(); ctx.arc(A[0], A[1], r, 0, TAU); ctx.fill(); ctx.stroke(); }
+}
 
 async function startHand() {
   try {
@@ -498,8 +541,8 @@ async function startHand() {
       try { handLM = await HandLandmarker.createFromOptions(fs, opts('GPU')); }
       catch { handLM = await HandLandmarker.createFromOptions(fs, opts('CPU')); }
     }
-    hand.status = '손을 보여주세요';
-    handCanvas.style.display = hand.preview ? 'block' : 'none';
+    hand.status = WAIT;
+    handWrap.style.display = hand.preview ? 'block' : 'none';
   } catch (err) {
     console.error(err);
     hand.status = '실패: ' + (err.name === 'NotAllowedError' ? '카메라 권한 거부' : err.name === 'NotFoundError' ? '카메라 없음' : (err.message || err));
@@ -511,7 +554,7 @@ async function startHand() {
 function stopHand(keepStatus) {
   handStream?.getTracks().forEach((t) => t.stop());
   handStream = null; handVideo = null; hand.active = false; HANDS.forEach((H) => { H.active = false; });
-  handCanvas.style.display = 'none';
+  handWrap.style.display = 'none';
   if (!keepStatus) hand.status = '꺼짐';
 }
 const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -537,6 +580,9 @@ function applyHandLandmarks(lm, now = performance.now(), slot = 0) {
   const k = wasOn ? 0.35 : 1;
   H.nx += (nx - H.nx) * k; H.ny += (ny - H.ny) * k;
   H.open += (o - H.open) * (wasOn ? 0.2 : 1);
+  // 관절 모양 표시용: 21점과 목표점(카메라 영상 좌표, 0~1)을 같은 비율로 부드럽게
+  for (let j = 0; j < 21; j++) { H.lm[j * 2] += (lm[j].x - H.lm[j * 2]) * k; H.lm[j * 2 + 1] += (lm[j].y - H.lm[j * 2 + 1]) * k; }
+  H.lx += (tx - H.lx) * k; H.ly += (ty - H.ly) * k;
   H.active = true; H.lastSeen = now;
   H.ndc.set(H.nx, H.ny);
   const t = (v) => (v < 0.33 ? `모임 ${(v * 100) | 0}%` : v > 0.66 ? `퍼짐 ${(v * 100) | 0}%` : `${(v * 100) | 0}%`);
@@ -551,19 +597,17 @@ function applyHandLandmarks(lm, now = performance.now(), slot = 0) {
 function drawHandPreview(lms) {
   const lm = lms && lms.length ? lms : null;
   if (!hand.preview || !handVideo) return;
-  const w = handCanvas.width, h = handCanvas.height;
+  const w = handCanvas.width, h = handCanvas.height, s = w / PV_SIZES[pvIdx]; // s = 화면 픽셀 배율
   hctx.save(); hctx.translate(w, 0); hctx.scale(-1, 1);
   hctx.drawImage(handVideo, 0, 0, w, h);
-  if (lm) {
-    lm.forEach((one, j) => {
-      hctx.fillStyle = j ? '#fc7' : '#7cf';
-      for (const p of one) { hctx.beginPath(); hctx.arc(p.x * w, p.y * h, 2, 0, TAU); hctx.fill(); }
-    });
-  }
+  if (lm) for (const one of lm) drawSkeleton(hctx, (j) => [one[j].x * w, one[j].y * h], hand.leaderColor, 2 * s, 2.5 * s);
   hctx.restore();
-  hctx.fillStyle = 'rgba(0,0,0,.55)'; hctx.fillRect(0, h - 18, w, 18);
-  hctx.fillStyle = '#fff'; hctx.font = '11px sans-serif';
-  hctx.fillText(lm ? `손 ${hand.openText}` : hand.status, 6, h - 5);
+  const msg = lm ? `손 ${hand.openText}` : hand.status === WAIT ? '' : hand.status;
+  if (msg) {
+    hctx.fillStyle = 'rgba(0,0,0,.55)'; hctx.fillRect(0, h - 18 * s, w, 18 * s);
+    hctx.fillStyle = '#fff'; hctx.font = `${11 * s}px sans-serif`;
+    hctx.fillText(msg, 6 * s, h - 5 * s);
+  }
 }
 function updateHand() {
   if (!hand.enabled || !handLM || !handVideo || handVideo.readyState < 2) return;
@@ -585,7 +629,7 @@ function updateHand() {
   lms.forEach((lm, j) => applyHandLandmarks(lm, now, want[j]));
   for (const H of HANDS) if (now - H.lastSeen > 400) H.active = false;
   if (!HANDS.some((H) => H.active)) hand.active = false;
-  hand.status = lms.length ? `인식 중 (손 ${lms.length}개)` : '손을 보여주세요';
+  hand.status = lms.length ? `인식 중 (손 ${lms.length}개)` : WAIT;
   drawHandPreview(lms);
 }
 const handIsActive = () => handOnK(0) || handOnK(1);
@@ -1587,6 +1631,61 @@ function updateRing(dt, c, L, op) {
   U.uCol.value.set(hand.leaderColor);
   U.uOp.value = op;
 }
+// ---- 새 화면 위 관절 손: 인식된 손을 관절 모양(점+뼈대)으로. 손의 조종점에 테두리 원, 조종점 → 리더 연결선 ----
+const stageCv = document.createElement('canvas');
+stageCv.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:2';
+document.body.appendChild(stageCv);
+const sctx = stageCv.getContext('2d');
+const _skp = [0, 0], _skv = new THREE.Vector3();
+let stageDirty = false;
+function drawStageHands(dt) {
+  const dpr = renderer.getPixelRatio(), W = Math.round(innerWidth * dpr), Hh = Math.round(innerHeight * dpr);
+  if (stageCv.width !== W || stageCv.height !== Hh) { stageCv.width = W; stageCv.height = Hh; }
+  const now = performance.now();
+  let any = false;
+  for (let c = 0; c < 2; c++) {
+    const H = HANDS[c], on = hand.skeleton && handOnK(c, now);
+    H.skOp += ((on ? 1 : 0) - H.skOp) * Math.min(1, dt * (on ? 4 : 1.5));
+    if (H.skOp < 0.003) H.skOp = 0; else any = true;
+  }
+  if (!any && !stageDirty) return;
+  sctx.clearRect(0, 0, W, Hh);
+  stageDirty = any;
+  if (!any) return;
+  const va = handVideo && handVideo.videoHeight ? handVideo.videoWidth / handVideo.videoHeight : 4 / 3;
+  const S = Hh * hand.skeletonScale; // 카메라 영상 높이 1 → 화면 px
+  const col = hand.leaderColor;
+  for (let c = 0; c < 2; c++) {
+    const H = HANDS[c];
+    if (!H.skOp) continue;
+    // 조종점(목표) 화면 위치. 관절은 이 점을 기준으로 거울처럼 배치 → 조종점이 늘 손가락 앞에 붙어 있음
+    const ox = (H.nx + 1) / 2 * W, oy = (1 - H.ny) / 2 * Hh;
+    const pt = (j) => { _skp[0] = ox - (H.lm[j * 2] - H.lx) * va * S; _skp[1] = oy + (H.lm[j * 2 + 1] - H.ly) * S; return _skp; };
+    sctx.globalAlpha = H.skOp * 0.9;
+    drawSkeleton(sctx, (j) => pt(j).slice(), col, 2 * dpr, 3.5 * dpr);
+    // 조종점의 테두리 원
+    const pr = hand.ringRadius * dpr;
+    sctx.globalAlpha = H.skOp;
+    if (hand.ring) { sctx.lineWidth = 1.5 * dpr; sctx.beginPath(); sctx.arc(ox, oy, pr, 0, TAU); sctx.stroke(); }
+    // 조종점 → 리더 연결선 (리더 원 둘레에서 둘레까지)
+    const L = H.leader >= 0 && H.leader < params.count ? H.leader : H.lastLeader;
+    if (hand.links && L >= 0 && L < params.count) {
+      boidW(L, _lw, 0);
+      _skv.set(_lw[0], _lw[1], _lw[2]).project(camera);
+      if (_skv.z < 1) {
+        const bx = (_skv.x + 1) / 2 * W, by = (1 - _skv.y) / 2 * Hh;
+        const dx = bx - ox, dy = by - oy, d = Math.hypot(dx, dy);
+        if (d > pr * 2 + 1) {
+          const ux = dx / d, uy = dy / d;
+          sctx.globalAlpha = H.skOp * hand.linkOpacity;
+          sctx.lineWidth = hand.linkWidth * dpr;
+          sctx.beginPath(); sctx.moveTo(ox + ux * pr, oy + uy * pr); sctx.lineTo(bx - ux * pr, by - uy * pr); sctx.stroke();
+        }
+      }
+    }
+  }
+  sctx.globalAlpha = 1;
+}
 // 텍스처 색 → 선 색: 이미지의 주요 색(색상 칸 12개 + 무채색 1칸)을 최대 3개 뽑아 팔레트로.
 // 개체마다 팔레트 중 하나 (면적 비율대로) → 두 색 이미지면 두 색 선이 섞여 나옴
 const PAL = 3;
@@ -1942,7 +2041,9 @@ fH.add(hand, 'linkOpacity', 0, 1, 0.01).name('연결선 진하기');
 fH.add(hand, 'linkWidth', 0.5, 6, 0.1).name('연결선 굵기 (px)');
 fH.add(hand, 'ring').name('리더 테두리 원');
 fH.addColor(hand, 'leaderColor').name('연결선·리더 색');
-fH.add(hand, 'preview').name('카메라 미리보기').onChange((v) => { handCanvas.style.display = v && hand.enabled ? 'block' : 'none'; });
+fH.add(hand, 'preview').name('카메라 미리보기').onChange((v) => { handWrap.style.display = v && handVideo ? 'block' : 'none'; });
+fH.add(hand, 'skeleton').name('손 관절 표시 (화면)');
+fH.add(hand, 'skeletonScale', 0.3, 3, 0.05).name('손 관절 크기 (화면)');
 if (hand.enabled) startHand(); // 기본: 시작하자마자 카메라 손 인식
 
 const fCap = gui.addFolder('화면 캡쳐');
@@ -1989,6 +2090,7 @@ function frame(dt) {
   const lv = (k) => (handOnK(k) && HANDS[k].leader < params.count ? HANDS[k].leader : -1);
   LEADER_IDX.value = lv(0); LEADER_IDX2.value = lv(1);
   updateLinks(dt);
+  drawStageHands(dt);
   if (PROF) { prof.sim += t1 - t0; prof.inst += performance.now() - t1; prof.n++; }
 }
 if (location.search.includes('debug')) window.__flock = {
