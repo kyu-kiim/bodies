@@ -1353,7 +1353,8 @@ const fly = {
 const flyIdx = new Int16Array(MAX).fill(-1), flyMem = new Int16Array(MAX);
 const _fv = new THREE.Vector3(), _fw = new THREE.Vector3(), _fb = [0, 0, 0];
 const camPt = (x, y, d) => camera.localToWorld(new THREE.Vector3(x, y, -d)); // 카메라 앞 d 거리, 화면 기준 x·y
-function flySpawn() {
+function flySpawn(kind) {
+  kind = kind || (Math.random() < 0.5 ? 'in' : 'out'); // in = 화면 밖에서 카메라 앞을 지나 무리에 합류, out = 무리에서 나와 다가왔다 돌아감
   const n = params.count, K = Math.min(Math.round(fly.size), n >> 2, 400);
   if (K < 3) return;
   let seed = -1;
@@ -1368,12 +1369,23 @@ function flySpawn() {
     if (cand.length < K) { cand.push([d, i]); if (cand.length === K) cand.sort((x, y) => y[0] - x[0]); }
     else if (d < cand[0][0]) { cand[0] = [d, i]; cand.sort((x, y) => y[0] - x[0]); }
   }
-  const mem = cand.map((c) => c[1]);
+  let mem = cand.map((c) => c[1]);
+  if (kind === 'in') { // 화면 밖에서 오는 무리: 여기저기 흩어진 개체를 골라야 원래 무리에 빈 자리가 티 나지 않음 (합류할 땐 각자 자리로 흩어짐)
+    const set = new Set();
+    for (let k = 0; k < K * 6 && set.size < K; k++) { const c = (Math.random() * n) | 0; if (flyIdx[c] < 0 && c !== HANDS[0].leader && c !== HANDS[1].leader) set.add(c); }
+    mem = [...set];
+  }
   let cx = 0, cy = 0, cz = 0;
   for (const i of mem) { cx += a[i * 16 + 12]; cy += a[i * 16 + 13]; cz += a[i * 16 + 14]; }
   cx /= mem.length; cy /= mem.length; cz /= mem.length;
   const offs = new Float32Array(mem.length * 3), lag = new Float32Array(mem.length);
   let rad = 0;
+  if (kind === 'in') { // 흩어진 개체들이라 실제 상대 위치 대신, 이웃 무리 크기의 납작한 덩어리로 배치
+    const r0 = Math.sqrt(cand.length ? cand[0][0] : 1) || camDist() * 0.03;
+    rad = r0;
+    mem.forEach((i, j) => { const o = j * 3, u = Math.random() * TAU, v = Math.acos(2 * Math.random() - 1), rr = r0 * Math.cbrt(Math.random());
+      offs[o] = rr * Math.sin(v) * Math.cos(u); offs[o + 1] = rr * Math.cos(v) * 0.45; offs[o + 2] = rr * Math.sin(v) * Math.sin(u); });
+  } else
   mem.forEach((i, j) => { const o = j * 3; offs[o] = a[i * 16 + 12] - cx; offs[o + 1] = a[i * 16 + 13] - cy; offs[o + 2] = a[i * 16 + 14] - cz; rad = Math.max(rad, Math.hypot(offs[o], offs[o + 1], offs[o + 2])); });
   // 무리 속 위치에 따라 조금씩 늦게 따라옴 (앞쪽이 먼저, 뒤쪽이 늦게 → 흐르는 띠)
   mem.forEach((i, j) => (lag[j] = Math.random() * 0.5 + 0.5 * (Math.hypot(offs[j * 3], offs[j * 3 + 1], offs[j * 3 + 2]) / (rad || 1))));
@@ -1382,14 +1394,24 @@ function flySpawn() {
   const near = D * fly.near * (0.8 + Math.random() * 0.5);
   const side = Math.random() < 0.5 ? -1 : 1, up = Math.random() * 1.2 - 0.6;
   const sc = (d) => [d * tH * A, d * tH]; // 깊이 d에서 화면 반폭·반높이
+  let P;
+  if (kind === 'in') {
+    // 경로: 카메라 옆 화면 밖(아주 가까이)에서 들어와 → 카메라 앞을 크게 지나 → 깊은 곳으로 → 무리 속 자기 자리에 합류
+    const d0 = near * 0.9, d1 = near * 1.6, d2 = D * (0.55 + Math.random() * 0.2);
+    P = [camPt(side * sc(d0)[0] * 1.9, (up + 0.3) * sc(d0)[1], d0),
+      camPt(side * sc(d1)[0] * 0.25, up * 0.4 * sc(d1)[1], d1),
+      camPt(-side * sc(d2)[0] * 0.3, -up * 0.3 * sc(d2)[1], d2),
+      new THREE.Vector3(cx, cy, cz)];
+  } else {
   // 경로: 무리 속 출발 → 멀리 깊은 곳에서 크게 휘어 → 카메라 바로 앞(화면 안쪽)을 스치듯 → 다시 깊은 곳 무리 쪽으로
-  const P = [new THREE.Vector3(cx, cy, cz)];
+  P = [new THREE.Vector3(cx, cy, cz)];
   const d1 = D * (1.25 + Math.random() * 0.3), d2 = near, d3 = D * (0.7 + Math.random() * 0.3);
   P.push(camPt(-side * sc(d1)[0] * 0.5, up * sc(d1)[1] * 0.5, d1));
   P.push(camPt(side * sc(d2)[0] * (0.15 + Math.random() * 0.35), (up * 0.5 + 0.1) * sc(d2)[1], d2));
   P.push(camPt(side * sc(d3)[0] * 0.55, -up * sc(d3)[1] * 0.4, d3));
   P.push(controls.target.clone().add(new THREE.Vector3((Math.random() - 0.5) * D * 0.3, (Math.random() - 0.5) * D * 0.2, (Math.random() - 0.5) * D * 0.3)));
-  const g = { mem, offs, lag, P, t: 0, dur: (9 + Math.random() * 4) / Math.max(0.2, fly.speed), comp: 0.85 };
+  }
+  const g = { kind, mem, offs, lag, P, t: 0, dur: (kind === 'in' ? 7 + Math.random() * 3 : 9 + Math.random() * 4) / Math.max(0.2, fly.speed), comp: 0.85 };
   const gi = fly.list.length;
   mem.forEach((i, j) => { flyIdx[i] = gi; flyMem[i] = j; });
   fly.list.push(g);
@@ -1422,7 +1444,8 @@ function flyPose(i, p, q) {
   const j = flyMem[i], o = j * 3;
   const tj = g.t - g.lag[j] * 0.1; // 개체마다 조금씩 늦게
   // 실제 자리 ↔ 비행 경로 섞기: 처음 12%와 마지막 18%에서 부드럽게
-  const w = THREE.MathUtils.smoothstep(tj, 0, 0.12) * (1 - THREE.MathUtils.smoothstep(tj, 0.82, 1));
+  // ('in'은 화면 밖에서 시작하므로 처음부터 경로 위, 합류할 때만 섞음)
+  const w = (g.kind === 'in' ? 1 : THREE.MathUtils.smoothstep(tj, 0, 0.12)) * (1 - THREE.MathUtils.smoothstep(tj, g.kind === 'in' ? 0.72 : 0.82, 1));
   if (w <= 0) return;
   // 가까이 올 때는 무리가 조금 모이도록 (그래도 원근 때문에 넓게 퍼져 보임)
   const comp = THREE.MathUtils.lerp(1, g.comp, Math.sin(Math.PI * THREE.MathUtils.clamp(tj, 0, 1)));
