@@ -589,8 +589,7 @@ const hand = {
   ringRadius: 9,         // 리더 원 반지름 (px, 고정)
   ring: true,            // 리더 바깥 테두리 원
   skeleton: true,        // 인식된 손을 관절 모양(점+뼈대)으로 새 화면 위에 표시
-  diagram: true,         // 손으로 조종하는 동안 화면을 '흐름 다이어그램'으로 바꿈 (검은 바탕 + 방향·대기 흐름·리더 연결만)
-  diagramBg: '#060608',
+  diagram: true,         // 손으로 조종하는 동안 지금 화면 위에 '흐름 다이어그램'을 겹침 (방향·대기 흐름·리더 연결)
   diagramInk: '#ffffff',
   diagramFlow: true,     // 대기의 흐름 (흐름 화살표 격자 + 떠다니는 유선)
   diagramArrows: true,   // 개체마다 진행 방향 화살표 (일부 개체)
@@ -1788,7 +1787,7 @@ const sctx = stageCv.getContext('2d');
 const _skp = [0, 0], _skv = new THREE.Vector3();
 let stageDirty = false;
 // =====================================================================
-// 흐름 다이어그램 모드: 손으로 조종하는 동안 화면이 검은 바탕의 분석 도면처럼 바뀜
+// 흐름 다이어그램 모드: 손으로 조종하는 동안 배경·새는 그대로 두고 그 위에 분석 도면 선을 겹침
 //  - 개체 = 작은 점, 일부는 진행 방향 화살표
 //  - 대기의 흐름 = 무리의 화면 속 속도를 격자에 모은 흐름장 → 흐름 화살표 + 그 흐름을 따라 떠다니는 유선
 //  - 리더 = 동심원 + 화면을 가로지르는 십자선 + 라벨, 리더에게 영향받는 개체로 가는 선과 번호 붙은 네모 표시
@@ -1847,8 +1846,6 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
     else { DF[c * 2] *= 0.985; DF[c * 2 + 1] *= 0.985; }
     DN[c] += (Math.min(1, cnt / 12) - DN[c]) * 0.1;
   }
-  // 바탕
-  ctx.globalAlpha = t; ctx.fillStyle = hand.diagramBg; ctx.fillRect(0, 0, W, Hh);
   const ink = hand.diagramInk;
   ctx.strokeStyle = ink; ctx.fillStyle = ink; ctx.lineCap = 'butt';
   const lw = Math.max(1, dpr * 0.8);
@@ -1981,7 +1978,7 @@ function drawStageHands(dt) {
   if (diag.t > 0) { const t0 = performance.now(); drawDiagram(sctx, W, Hh, dpr, diag.t, dt); prof.dg = (prof.dg || 0) * 0.95 + (performance.now() - t0) * 0.05; }
   const va = handVideo && handVideo.videoHeight ? handVideo.videoWidth / handVideo.videoHeight : 4 / 3;
   const S = Hh * hand.skeletonScale; // 카메라 영상 높이 1 → 화면 px
-  const col = diag.t > 0.5 ? hand.diagramInk : hand.leaderColor;
+  const col = hand.leaderColor;
   for (let c = 0; c < 2; c++) {
     const H = HANDS[c];
     if (!H.skOp) continue;
@@ -2379,7 +2376,6 @@ fH.add(hand, 'skeleton').name('손 관절 표시 (화면)');
 fH.add(hand, 'diagram').name('손 조종 시 흐름 다이어그램 화면');
 fH.add(hand, 'diagramFlow').name('다이어그램: 대기의 흐름');
 fH.add(hand, 'diagramArrows').name('다이어그램: 개체 방향 화살표');
-fH.addColor(hand, 'diagramBg').name('다이어그램 바탕색');
 fH.addColor(hand, 'diagramInk').name('다이어그램 선 색');
 fH.add(hand, 'skeletonScale', 0.3, 3, 0.05).name('손 관절 크기 (화면)');
 if (hand.enabled) startHand(); // 기본: 시작하자마자 카메라 손 인식
