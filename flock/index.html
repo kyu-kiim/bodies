@@ -621,6 +621,7 @@ function setPreviewSize(i) {
   handCanvas.style.width = w + 'px'; handCanvas.style.height = h + 'px';
   handCanvas.width = Math.round(w * dpr); handCanvas.height = Math.round(h * dpr);
   try { localStorage.setItem('flock.previewSize', String(pvIdx)); } catch {}
+  setTimeout(() => updateStamp(), 0); // 날짜·시간을 미리보기 위로 다시 맞춤 (스크립트가 다 읽힌 뒤)
 }
 const pvBar = document.createElement('div');
 pvBar.style.cssText = 'position:absolute;top:4px;right:4px;display:flex;gap:4px;opacity:.45;transition:opacity .2s';
@@ -1829,10 +1830,10 @@ function updateRing(dt, c, L, op) {
 // ---- 새 화면 위 관절 손: 인식된 손을 관절 모양(점+뼈대)으로. 손의 조종점에 테두리 원, 조종점 → 리더 연결선 ----
 const stageCv = document.createElement('canvas');
 stageCv.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:2';
-// 왼쪽 위 탐조 기록: 지금 한국 날짜·시간 (1초마다 갱신)
+// 웹캠 미리보기 바로 위: 지금 한국 날짜·시간 (1초마다 갱신)
 const stamp = { on: true, color: '#16171d' };
 const stampEl = document.createElement('div');
-stampEl.style.cssText = 'position:fixed;left:14px;top:12px;z-index:3;pointer-events:none;font:11px/1.45 ui-monospace,Menlo,monospace;letter-spacing:.04em;white-space:pre;opacity:.8';
+stampEl.style.cssText = 'position:fixed;left:14px;bottom:12px;z-index:5;pointer-events:none;font:11px/1.45 ui-monospace,Menlo,monospace;letter-spacing:.04em;white-space:pre;opacity:.8';
 document.body.appendChild(stampEl);
 const _kst = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', weekday: 'short' });
 const _kstDay = ['일', '월', '화', '수', '목', '금', '토'], _kstEn = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -1840,6 +1841,9 @@ function updateStamp() {
   stampEl.style.display = stamp.on ? 'block' : 'none';
   if (!stamp.on) return;
   stampEl.style.color = stamp.color;
+  // 웹캠 미리보기가 보이면 그 바로 위, 없으면 왼쪽 아래 모서리
+  const pvH = handWrap.style.display !== 'none' ? handWrap.offsetHeight : 0;
+  stampEl.style.bottom = (pvH ? 12 + pvH + 6 : 12) + 'px';
   const p = Object.fromEntries(_kst.formatToParts(new Date()).map((x) => [x.type, x.value]));
   const wd = _kstDay[_kstEn.indexOf(p.weekday)] ?? '';
   stampEl.textContent = `${p.year}.${p.month}.${p.day} (${wd})  ${p.hour}:${p.minute}:${p.second} KST`;
@@ -1960,7 +1964,7 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
   ctx.font = `${9 * dpr}px ui-monospace, Menlo, monospace`; ctx.textBaseline = 'middle';
   // 왼쪽 위 범례
   ctx.globalAlpha = dA(t, 0.7);
-  ctx.fillText(`FLOW FIELD ${gw}×${gh}   N=${n}`, 14 * dpr, (stamp.on ? 40 : 18) * dpr); // 날짜·시간 아래
+  ctx.fillText(`FLOW FIELD ${gw}×${gh}   N=${n}`, 14 * dpr, 18 * dpr);
   ctx.globalAlpha = 1;
 }
 function drawStageHands(dt) {
@@ -2291,7 +2295,7 @@ fV.add(fly, 'max', 1, 4, 1).name('가까이: 동시에 최대 몇 무리');
 fV.add(fly, 'near', 0.05, 0.6, 0.01).name('가까이: 거리 (작을수록 크게)');
 fV.add(fly, 'speed', 0.3, 3, 0.05).name('가까이: 빠르기');
 fV.add({ f() { flySpawn(); } }, 'f').name('가까이: 지금 한 무리');
-fV.add(stamp, 'on').name('왼쪽 위 탐조 날짜·시간').onChange(updateStamp);
+fV.add(stamp, 'on').name('웹캠 위 날짜·시간').onChange(updateStamp);
 fV.addColor(stamp, 'color').name('탐조 날짜 글자 색').onChange(updateStamp);
 fV.add(fly, 'sweep').name('무리 전체가 화면을 덮으며 지나감');
 fV.add(fly, 'sweepEvery', 15, 300, 5).name('덮기: 평균 몇 초마다');
