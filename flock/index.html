@@ -584,7 +584,7 @@ const hand = {
   diagramFlowInk: '#0919fb', // 다이어그램: 대기 흐름 선·격자 색
   diagramStrength: 1.8,  // 다이어그램 선 진하기 (투명도 배율)
   diagramWeight: 1.6,    // 다이어그램 선 굵기 배율
-  diagramHideBirds: true, // 다이어그램이 켜지면 3D 새를 감추고 점·화살표로만 표시
+  diagramHideBirds: false, // 켜면: 다이어그램 중 3D 새를 감추고 점·화살표로만 표시 (기본 끔 = 새는 그대로)
   diagramFlow: true,     // 대기의 흐름 (흐름 화살표 격자)
   diagramArrows: true,   // 개체마다 진행 방향 화살표 (일부 개체)
   skeletonScale: 0.6,    // 화면 위 관절 손 크기 (1 = 카메라 속 손 크기를 화면 높이에 맞춘 비율)
@@ -1944,10 +1944,12 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
     ctx.stroke();
   }
   ctx.strokeStyle = ink; ctx.lineWidth = lw;
-  // 개체: 작은 점
-  ctx.globalAlpha = dA(t, 0.55);
-  const ds = Math.max(2, 2.2 * dpr);
-  for (let i = 0; i < n; i++) if (DOK[i]) ctx.fillRect(DSX[i] - ds / 2, DSY[i] - ds / 2, ds, ds);
+  // 개체: 작은 점 (새를 점으로만 보여줄 때만. 기본은 3D 새가 그대로 보이므로 점은 그리지 않음)
+  if (hand.diagramHideBirds) {
+    ctx.globalAlpha = dA(t, 0.55);
+    const ds = Math.max(2, 2.2 * dpr);
+    for (let i = 0; i < n; i++) if (DOK[i]) ctx.fillRect(DSX[i] - ds / 2, DSY[i] - ds / 2, ds, ds);
+  }
   // 일부 개체의 진행 방향 화살표
   if (hand.diagramArrows) {
     ctx.globalAlpha = dA(t, 0.6); ctx.lineWidth = lw; ctx.beginPath();
