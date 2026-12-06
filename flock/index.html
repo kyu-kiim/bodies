@@ -112,7 +112,9 @@ Object.assign(params, PRESETS[params.model]);
 // 렌더러 / 장면 / 카메라 / 조명
 // =====================================================================
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+// 최적화: 기본 렌더 해상도 1배 (레티나 2배는 픽셀 수가 4배). 성능 폴더에서 바꾸면 기억함
+const PR0 = Number(localStorage.getItem('flock.pr')) || 1;
+renderer.setPixelRatio(PR0);
 renderer.setSize(innerWidth, innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 document.body.appendChild(renderer.domElement);
@@ -224,9 +226,14 @@ const SKY_GLSL = `
     vec3 c = skyBase(fc);
     return c + (skyHash(fc + fract(uSkyT)) - 0.5) / 255.0; // 계단 무늬 방지
   }
+  // 개체 헤이즈용: 구름 노이즈 없이 그라데이션 + 해 번짐만 (개체 픽셀마다 노이즈 5겹을 계산하던 비용 제거)
   vec3 skyHaze(vec2 fc) {
     if (uSkyOn < 0.5) return uBgLin;
-    return skyBase(fc);
+    vec2 uv = fc / uRes; float asp = uRes.x / uRes.y;
+    vec3 c = mix(uHor, uZen, pow(clamp(uv.y, 0.0, 1.0), 0.75));
+    vec2 d = (uv - uSunPos) * vec2(asp, 1.0); float r = length(d);
+    c += uSun * (exp(-r * r / (uSunSize * uSunSize)) * 0.8 + exp(-r / (uSunSize * 2.5)) * 0.35) * uSunGlow;
+    return mix(c, uCloudCol, 0.25 * uCloud); // 구름 평균 색을 살짝
   }
   vec3 skyBase(vec2 fc) {
     vec2 uv = fc / uRes; float asp = uRes.x / uRes.y;
@@ -514,7 +521,10 @@ const SV = new Float32Array(MAX * 3);
 const prevFwd = new Float32Array(MAX * 3);
 // 부드러운 노이즈: 개체마다 천천히 떠도는 회전 축 (매 프레임 새 난수 대신)
 const NW = new Float32Array(MAX * 3);
-const gauss = () => { let u = 0, v = 0; while (u === 0) u = Math.random(); v = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * v); };
+const gaussExact = () => { let u = 0, v = 0; while (u === 0) u = Math.random(); v = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+// 최적화: 정규분포 난수를 미리 만들어 둔 표에서 꺼냄 (매번 log·sqrt·cos 계산 대신). 시작 위치를 가끔 무작위로 옮겨 반복 무늬 방지
+const GT = Float32Array.from({ length: 65536 }, gaussExact); let gI = 0;
+const gauss = () => { gI = (gI + 1) & 65535; if (gI === 0) gI = (Math.random() * 65536) | 0; return GT[gI]; };
 
 // 원본 V2D.random(mag): 임의 방향, 크기 mag (3D에서는 구면 위 균등 방향)
 function randomDir(out, o, mag) {
@@ -628,11 +638,8 @@ const hand = {
   skeleton: true,        // 인식된 손을 관절 모양(점+뼈대)으로 새 화면 위에 표시
   diagram: true,         // 손으로 조종하는 동안 지금 화면 위에 '흐름 다이어그램'을 겹침 (방향·대기 흐름·리더 연결)
   diagramInk: '#000000',  // 다이어그램: 새 점·화살표·글자 색
-  diagramFlowInk: '#0919fb', // 다이어그램: 대기 흐름 선·격자 색
   diagramStrength: 1.8,  // 다이어그램 선 진하기 (투명도 배율)
   diagramWeight: 1.6,    // 다이어그램 선 굵기 배율
-  diagramHideBirds: false, // 켜면: 다이어그램 중 3D 새를 감추고 점·화살표로만 표시 (기본 끔 = 새는 그대로)
-  diagramFlow: true,     // 대기의 흐름 (흐름 화살표 격자)
   diagramArrows: false,  // 개체마다 진행 방향 화살표 (일부 개체), 기본 끔
   skeletonScale: 0.6,    // 화면 위 관절 손 크기 (1 = 카메라 속 손 크기를 화면 높이에 맞춘 비율)
   ghost: true,           // 아무도 손을 올리지 않으면, 반투명한 '유령 손'이 대신 새떼를 조종하며 시범을 보임
@@ -652,6 +659,46 @@ const mkHand = () => ({ active: false, lastSeen: -1e9, nx: 0, ny: 0, open: 0.5, 
 const HANDS = [mkHand(), mkHand()];
 const handOnK = (k, now = performance.now()) => HANDS[k].active && now - HANDS[k].lastSeen < 500;
 let handLM = null, handVideo = null, handStream = null, handLastT = -1;
+// 최적화: 손 인식(MediaPipe)을 별도 스레드(Web Worker)에서 돌려 화면 그리기가 멈추지 않게. 실패하면 예전처럼 메인 스레드에서
+let handWorker = null, handBusy = false;
+function startHandWorker() {
+  const src = `self.exports = {}; self.module = { exports: self.exports };
+    let lm = null, FilesetResolver, HandLandmarker;
+    self.onmessage = async (e) => {
+      const d = e.data;
+      if (d.type === 'init') {
+        try {
+          // CDN이 .cjs를 JS 형식으로 주지 않아서, 받아서 blob으로 불러옴
+          const txt = await (await fetch('${MP_URL}/vision_bundle.cjs')).text();
+          importScripts(URL.createObjectURL(new Blob([txt], { type: 'text/javascript' })));
+          ({ FilesetResolver, HandLandmarker } = self.exports);
+          const fs = await FilesetResolver.forVisionTasks('${MP_URL}/wasm');
+          const opts = (delegate) => ({ baseOptions: { modelAssetPath: '${MP_MODEL}', delegate }, runningMode: 'VIDEO', numHands: 2,
+            minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5 });
+          try { lm = await HandLandmarker.createFromOptions(fs, opts('GPU')); }
+          catch { lm = await HandLandmarker.createFromOptions(fs, opts('CPU')); }
+          self.postMessage({ type: 'ready' });
+        } catch (err) { self.postMessage({ type: 'error', msg: String(err && err.message || err) }); }
+      } else if (d.type === 'frame') {
+        let r = null;
+        try { r = lm.detectForVideo(d.bmp, d.t); } catch (err) {}
+        d.bmp.close();
+        self.postMessage({ type: 'res', lms: (r && r.landmarks) || [], hd: r ? (r.handednesses || r.handedness || []) : [] });
+      }
+    };`;
+  return new Promise((resolve, reject) => {
+    const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+    const to = setTimeout(() => { w.terminate(); reject(new Error('worker timeout')); }, 45000);
+    w.onerror = (e) => { clearTimeout(to); w.terminate(); reject(e.message || e); };
+    w.onmessage = (e) => {
+      const d = e.data;
+      if (d.type === 'ready') { clearTimeout(to); w.onerror = null; handWorker = w; resolve(); }
+      else if (d.type === 'error') { clearTimeout(to); w.terminate(); reject(d.msg); }
+      else if (d.type === 'res') { handBusy = false; if (hand.enabled && handVideo) handleHandResult(d.lms, d.hd, performance.now()); }
+    };
+    w.postMessage({ type: 'init' });
+  });
+}
 // 왼쪽 아래 웹캠 미리보기 + 크기 조절 버튼 (− / +), 크기는 이 브라우저에 기억
 const handWrap = document.createElement('div');
 handWrap.id = 'handPreview';
@@ -712,8 +759,11 @@ async function startHand() {
       hand.status = '카메라 끊김 — 다시 연결 중…'; stopHand(true); hand.enabled = true;
       setTimeout(() => hand.enabled && startHand(), 3000);
     });
-    if (!handLM) {
+    if (!handLM && !handWorker) {
       hand.status = 'MediaPipe 불러오는 중…';
+      try { await startHandWorker(); } catch (e) { console.warn('손 인식 worker 실패 → 메인 스레드에서 실행', e); }
+    }
+    if (!handLM && !handWorker) {
       const { FilesetResolver, HandLandmarker } = await import(`${MP_URL}/vision_bundle.mjs`);
       const fs = await FilesetResolver.forVisionTasks(`${MP_URL}/wasm`);
       const opts = (delegate) => ({ baseOptions: { modelAssetPath: MP_MODEL, delegate }, runningMode: 'VIDEO', numHands: 2,
@@ -733,7 +783,7 @@ async function startHand() {
 }
 function stopHand(keepStatus) {
   handStream?.getTracks().forEach((t) => t.stop());
-  handStream = null; handVideo = null; hand.active = false; HANDS.forEach((H) => { H.active = false; });
+  handStream = null; handVideo = null; handBusy = false; hand.active = false; HANDS.forEach((H) => { H.active = false; });
   handWrap.style.display = 'none';
   if (!keepStatus) hand.status = '꺼짐';
 }
@@ -791,15 +841,24 @@ function drawHandPreview(lms) {
   }
 }
 function updateHand() {
-  if (!hand.enabled || !handLM || !handVideo || handVideo.readyState < 2) return;
+  if (!hand.enabled || !(handLM || handWorker) || !handVideo || handVideo.readyState < 2) return;
   if (handVideo.currentTime === handLastT) return; // 새 영상 프레임일 때만 (보통 30fps)
+  if (handWorker) { // 별도 스레드: 앞 프레임 결과가 오기 전엔 새로 보내지 않음 (밀리지 않게)
+    if (handBusy) return;
+    handLastT = handVideo.currentTime; handBusy = true;
+    const t = performance.now();
+    createImageBitmap(handVideo).then((bmp) => handWorker.postMessage({ type: 'frame', bmp, t }, [bmp])).catch(() => { handBusy = false; });
+    return;
+  }
   handLastT = handVideo.currentTime;
   const now = performance.now();
   const res = handLM.detectForVideo(handVideo, now);
-  const lms = res.landmarks || [];
+  handleHandResult(res.landmarks || [], res.handednesses ?? res.handedness ?? [], now);
+}
+function handleHandResult(lms, hd, now) {
   // 손마다 칸 정하기: 왼손 → 0, 오른손 → 1. 둘이 같은 쪽으로 판별되면 직전 위치에 가까운 칸으로
   const want = lms.map((lm, j) => {
-    const lab = res.handednesses?.[j]?.[0]?.categoryName ?? res.handedness?.[j]?.[0]?.categoryName;
+    const lab = hd?.[j]?.[0]?.categoryName;
     return lab === 'Right' ? 1 : 0;
   });
   if (lms.length === 2 && want[0] === want[1]) {
@@ -867,10 +926,43 @@ function wave(p) {
 const _st = [0, 0, 0];
 const kD = new Float64Array(16), kJ = new Int32Array(16);
 const NB = new Int32Array(MAX * 16), NBn = new Uint8Array(MAX);
+const LT = new Float32Array(129 * 3); // 군무 리더 꼬리 경로 표
 let nbFrame = 0;
+// 이웃 목록을 몇 프레임마다 새로 찾을지 (그 사이엔 저장된 이웃으로 힘만 다시 계산). 4프레임 ≈ 67ms ≈ 찌르레기의 반응 지연
+const NB_EVERY = 4;
 // 3×3×3 이웃 칸을 가운데부터 가까운 순서로
 const OFF27 = (() => { const o = []; for (let z = -1; z <= 1; z++) for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) o.push([x, y, z]);
   o.sort((a, b) => (a[0] ** 2 + a[1] ** 2 + a[2] ** 2) - (b[0] ** 2 + b[1] ** 2 + b[2] ** 2)); return Int8Array.from(o.flat()); })();
+// 머머레이션 이웃 찾기: 3×3×3 칸을 가까운 순서로 보되, 이미 찾은 K번째 이웃보다 먼 칸은 통째로 건너뜀 (결과는 같고 훑는 개체 수는 줄어듦)
+// 가장 가까운 K마리 (뒤쪽 사각 제외) → kJ/kD에 거리순, 개수 반환
+function knnSearch(i, px, py, pz, vx, vy, vz, v2, K, blindC) {
+  const cs = gScale, cx = Math.min(gCols - 1, Math.max(0, Math.floor(px / cs))), cy = Math.min(gRows - 1, Math.max(0, Math.floor(py / cs))), cz = Math.min(gLays - 1, Math.max(0, Math.floor(pz / cs)));
+  let nk = 0;
+  for (let oi = 0; oi < 81; oi += 3) {
+    const xx = cx + OFF27[oi], yy = cy + OFF27[oi + 1], zz = cz + OFF27[oi + 2];
+    if (xx < 0 || xx >= gCols || yy < 0 || yy >= gRows || zz < 0 || zz >= gLays) continue;
+    if (nk === K) { // 칸 상자까지의 최소 거리가 K번째 이웃보다 멀면 건너뜀
+      const x0 = xx * cs, y0 = yy * cs, z0 = zz * cs;
+      const dx = px < x0 ? x0 - px : px > x0 + cs ? px - x0 - cs : 0;
+      const dy = py < y0 ? y0 - py : py > y0 + cs ? py - y0 - cs : 0;
+      const dz = pz < z0 ? z0 - pz : pz > z0 + cs ? pz - z0 - cs : 0;
+      if (dx * dx + dy * dy + dz * dz >= kD[K - 1]) continue;
+    }
+    const h = (zz * gRows + yy) * gCols + xx;
+    for (let q = cellStart[h], qe = cellStart[h + 1]; q < qe; q++) {
+      const j = sorted[q]; if (j === i) continue;
+      const j3 = j * 3;
+      const ox = P[j3] - px, oy = P[j3 + 1] - py, oz = P[j3 + 2] - pz;
+      const d2 = ox * ox + oy * oy + oz * oz;
+      if (nk === K && d2 >= kD[K - 1]) continue;
+      if (blindC > 0) { const dt = ox * vx + oy * vy + oz * vz; if (dt < 0 && dt * dt > blindC * d2 * v2) continue; }
+      let t = nk < K ? nk++ : K - 1;
+      while (t > 0 && kD[t - 1] > d2) { kD[t] = kD[t - 1]; kJ[t] = kJ[t - 1]; t--; }
+      kD[t] = d2; kJ[t] = j;
+    }
+  }
+  return nk;
+}
 // 개체의 '기울어진 위쪽': 하늘의 위(up)를 진행 방향 축으로 bank만큼 돌린 것.
 // 찌르레기 무리는 평소엔 지면과 나란히 날다가, 선회할 때 무리의 면이 선회 방향으로 기운다 (Ballerini 외 2008)
 const _bn = [0, 1, 0];
@@ -1130,7 +1222,7 @@ function stepBoids(delta) {
   if (params.model === 'murmur' && params.choreoSplit > 0 && cw > 0.001) buildSheet();
   const candS = new Int32Array(27), candE = new Int32Array(27);
   const murmur = params.model === 'murmur';
-  nbFrame ^= 1;
+  nbFrame = (nbFrame + 1) % NB_EVERY;
   const K = Math.max(1, Math.min(16, params.topoK | 0)), sepR = params.sepRadius * sepMul;
   // 뒤쪽 사각의 반각 cos² (60° 사각 → 반각 30° → 0.75)
   const blindC = params.blindAngle > 0 ? Math.cos(THREE.MathUtils.degToRad(params.blindAngle / 2)) ** 2 : 0;
@@ -1138,8 +1230,15 @@ function stepBoids(delta) {
   _upS.set(0, 1, 0).applyQuaternion(SIM_Q_INV);
   const ux = _upS.x, uy = _upS.y, uz = _upS.z, flat = murmur ? params.flatten : 0;
 
+  if (cw > 0.001 && choreo.trail > 0 && !(params.choreoSplit > 0)) for (let q = 0; q <= 128; q++) {
+    leaderAt(choreo.t - (q / 128) * choreo.trail); LT[q * 3] = _lp[0]; LT[q * 3 + 1] = _lp[1]; LT[q * 3 + 2] = _lp[2];
+  }
   let sumSin = 0, sumCos = 0;
+  // 최적화: 무리의 힘(이웃·손·군무)은 개체를 반씩 나눠 번갈아 계산 (개체마다 30Hz, 위치 이동은 매 프레임 60Hz).
+  // 계산하지 않는 프레임에는 직전 가속도를 그대로 써서 부드럽게 움직임. 손의 리더는 매 프레임 계산
+  const ldA = on0 ? HANDS[0].leader : -1, ldB = on1 ? HANDS[1].leader : -1;
   for (let i = 0; i < n; i++) {
+    if (((i + nbFrame) & 1) && i !== ldA && i !== ldB) continue;
     const i3 = i * 3;
     const px = P[i3], py = P[i3 + 1], pz = P[i3 + 2];
     const vx = V[i3], vy = V[i3 + 1], vz = V[i3 + 2];
@@ -1148,35 +1247,13 @@ function stepBoids(delta) {
 
     if (murmur && s > 0) {
       // ---------- 머머레이션: 위상적(topological) 이웃 — 거리와 상관없이 가장 가까운 K마리 ----------
-      // 최적화: 이웃 목록은 2프레임마다 새로 찾고(개체를 반씩 번갈아), 그 사이에는 저장된 목록으로 힘만 다시 계산.
-      // 찌르레기의 반응 지연(수십 ms)보다 짧은 간격이라 움직임 차이는 거의 없고 계산은 약 절반.
+      // 최적화: 이웃 목록은 NB_EVERY 프레임마다 새로 찾고(개체를 나눠 번갈아), 그 사이에는 저장된 목록으로 힘만 다시 계산.
+      // (힘을 계산하는 프레임 = (i + nbFrame)이 짝수일 때이므로, 4의 배수일 때 새로 찾으면 그 안에 항상 포함됨)
+      // 찌르레기의 반응 지연(약 70ms)과 비슷한 간격이라 움직임 차이는 거의 없음.
       let nk = 0;
       const nb = i * 16;
-      if (((i + nbFrame) & 1) === 0 || NBn[i] === 0) {
-      const cx = Math.floor(px / s), cy = Math.floor(py / s), cz = Math.floor(pz / s);
-      for (let oi = 0; oi < 81; oi += 3) {
-        // 자기 칸부터 가까운 칸 순서로 → 가까운 K개가 빨리 채워져 먼 후보를 일찍 버림
-        const xx = cx + OFF27[oi], yy = cy + OFF27[oi + 1], zz = cz + OFF27[oi + 2];
-        if (xx < 0 || xx >= gCols || yy < 0 || yy >= gRows || zz < 0 || zz >= gLays) continue;
-        {
-          {
-            const h = (zz * gRows + yy) * gCols + xx;
-            for (let q = cellStart[h], qe = cellStart[h + 1]; q < qe; q++) {
-              const j = sorted[q]; if (j === i) continue;
-              const j3 = j * 3;
-              const ox = P[j3] - px, oy = P[j3 + 1] - py, oz = P[j3 + 2] - pz;
-              const d2 = ox * ox + oy * oy + oz * oz;
-              if (nk === K && d2 >= kD[K - 1]) continue;
-              // 사각(blind angle): 바로 뒤쪽 원뿔 안의 개체는 보지 못함 → 이웃이 옆쪽에 더 많아지는 비등방성
-              if (blindC > 0) { const dt = ox * vx + oy * vy + oz * vz; if (dt < 0 && dt * dt > blindC * d2 * v2) continue; }
-              // 삽입 정렬로 가장 가까운 K개 유지
-              let t = nk < K ? nk++ : K - 1;
-              while (t > 0 && kD[t - 1] > d2) { kD[t] = kD[t - 1]; kJ[t] = kJ[t - 1]; t--; }
-              kD[t] = d2; kJ[t] = j;
-            }
-          }
-        }
-      }
+      if ((i + nbFrame) % NB_EVERY === 0 || NBn[i] === 0) {
+      nk = knnSearch(i, px, py, pz, vx, vy, vz, v2, K, blindC);
       for (let t = 0; t < nk; t++) NB[nb + t] = kJ[t];
       NBn[i] = nk;
       } else {
@@ -1333,7 +1410,10 @@ function stepBoids(delta) {
         if (params.choreoSplit > 0) {
           leaderBAt(tt); const w = blendW[i];
           lx = _lp[0] + (_lb[0] - _lp[0]) * w; ly = _lp[1] + (_lb[1] - _lp[1]) * w; lz = _lp[2] + (_lb[2] - _lp[2]) * w;
-        } else { leaderAt(tt); lx = _lp[0]; ly = _lp[1]; lz = _lp[2]; }
+        } else { // 최적화: 개체마다 경로를 계산하지 않고, 프레임마다 만든 꼬리 표(128칸)에서 보간
+          const u = lag[i] * 128, u0 = u | 0, f = u - u0, o0 = u0 * 3, o1 = Math.min(128, u0 + 1) * 3;
+          lx = LT[o0] + (LT[o1] - LT[o0]) * f; ly = LT[o0 + 1] + (LT[o1 + 1] - LT[o0 + 1]) * f; lz = LT[o0 + 2] + (LT[o1 + 2] - LT[o0 + 2]) * f;
+        }
         // 목표점은 공간 안쪽에 두어, 무리 일부가 경계를 넘어 반대편으로 조각나지 않게
         lx = Math.min(W * 0.92, Math.max(W * 0.08, lx)); ly = Math.min(H * 0.92, Math.max(H * 0.08, ly)); lz = Math.min(D * 0.9, Math.max(D * 0.1, lz));
       }
@@ -1626,7 +1706,13 @@ function updateInstances(dt) {
     _y.crossVectors(_z, _x);
     _m.makeBasis(_x, _y, _z);
     _q.setFromRotationMatrix(_m);
-    quat[i].slerp(_q, rotK);
+    { // 최적화: slerp 대신 정규화 선형 보간 (작은 보간 비율에서는 결과가 거의 같고 acos·sin 계산이 없음)
+      const q = quat[i]; let bx = _q._x, by = _q._y, bz = _q._z, bw = _q._w;
+      if (q._x * bx + q._y * by + q._z * bz + q._w * bw < 0) { bx = -bx; by = -by; bz = -bz; bw = -bw; }
+      const nx = q._x + (bx - q._x) * rotK, ny = q._y + (by - q._y) * rotK, nz = q._z + (bz - q._z) * rotK, nw = q._w + (bw - q._w) * rotK;
+      const il = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz + nw * nw) || 1);
+      q._x = nx * il; q._y = ny * il; q._z = nz * il; q._w = nw * il;
+    }
 
     const lx = (P[i3] - hx) * wpp, ly = (P[i3 + 1] - hy) * wpp, lz = (P[i3 + 2] - hz) * wpp;
     _p.set(rx(lx, ly, lz) + SIM_C.x, ry(lx, ly, lz) + SIM_C.y, rz(lx, ly, lz) + SIM_C.z);
@@ -1898,25 +1984,24 @@ const sctx = stageCv.getContext('2d');
 const _skp = [0, 0], _skv = new THREE.Vector3();
 let stageDirty = false;
 // =====================================================================
-// 흐름 다이어그램 모드: 손으로 조종하는 동안 배경·새는 그대로 두고 그 위에 분석 도면 선을 겹침
-//  - 개체 = 작은 점, 일부는 진행 방향 화살표
-//  - 대기의 흐름 = 화면 전체의 흐름 선 격자. 손이 닿지 않은 곳은 그대로, 손이 지나간 자리만 손의 움직임 방향으로 바뀜
+// 흐름 다이어그램 모드: 손으로 조종하는 동안 배경·새는 그대로 두고 그 위에 선을 겹침
+//  - 일부 개체의 진행 방향 화살표 (옵션, 기본 끔)
 // =====================================================================
 const diag = { t: 0, init: false, hp: [0, 1].map(() => ({ x: 0, y: 0, vx: 0, vy: 0, ok: false })) };
 const DSX = new Float32Array(MAX), DSY = new Float32Array(MAX), DVX = new Float32Array(MAX), DVY = new Float32Array(MAX), DOK = new Uint8Array(MAX);
 const _dgM = new THREE.Matrix4();
-let DGW = 0, DGH = 0, DF = null;
 function arrowHead(ctx, x, y, ux, uy, s) {
   ctx.moveTo(x, y); ctx.lineTo(x - ux * s - uy * s * 0.55, y - uy * s + ux * s * 0.55);
   ctx.moveTo(x, y); ctx.lineTo(x - ux * s + uy * s * 0.55, y - uy * s - ux * s * 0.55);
 }
 const dA = (t, a) => t * Math.min(1, a * hand.diagramStrength);
 function drawDiagram(ctx, W, Hh, dpr, t, dt) {
+  if (!hand.diagramArrows) { diag.init = false; return; } // 남은 표시는 개체 방향 화살표(옵션)뿐 → 꺼져 있으면 계산도 안 함
   const n = params.count, a = mesh.instanceMatrix.array;
   _dgM.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
   const m = _dgM.elements;
-  // 개체 화면 위치·속도
-  for (let i = 0; i < n; i++) {
+  // 개체 화면 위치·속도 (화살표를 그리는 개체만)
+  for (let i = 0; i < n; i += 11) {
     const k = i * 16, x = a[k + 12], y = a[k + 13], z = a[k + 14];
     const w = m[3] * x + m[7] * y + m[11] * z + m[15];
     if (w <= 0) { DOK[i] = 0; continue; }
@@ -1929,85 +2014,18 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
     DSX[i] = sx; DSY[i] = sy; DOK[i] = 1;
   }
   diag.init = true;
-  // 흐름장 격자: 손이 닿지 않은 곳은 그대로 머물고, 손이 지나간 자리만 손의 움직임 방향으로 바뀜 (잔상처럼 남음)
-  const cs = Math.round(Math.max(W, Hh) / 64); diag.cell = cs; // 촘촘한 격자
-  const gw = Math.ceil(W / cs), gh = Math.ceil(Hh / cs);
-  if (gw !== DGW || gh !== DGH) {
-    DGW = gw; DGH = gh; DF = new Float32Array(gw * gh * 2);
-    // 처음 상태: 잔잔하게 휘어 흐르는 바람 (부드러운 각도장)
-    const m0 = 0.45 * dpr, ph = Math.random() * 10, gs = 34 / 64; // 격자가 촘촘해져도 바람 모양의 크기는 그대로
-    for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
-      const ang = 0.9 * Math.sin((i * 0.17 + j * 0.11) * gs + ph) + 0.6 * Math.cos((j * 0.21 - i * 0.08) * gs + ph * 0.7) - 0.3;
-      DF[(j * gw + i) * 2] = Math.cos(ang) * m0; DF[(j * gw + i) * 2 + 1] = Math.sin(ang) * m0;
-    }
-  }
-  const R2 = (Math.max(W, Hh) * 0.13) ** 2, mMax = 4 * dpr;
-  for (let k = 0; k < 2; k++) {
-    const Hk = HANDS[k], hp = diag.hp[k];
-    if (!handOnK(k)) { hp.ok = false; continue; }
-    const hx = (Hk.nx + 1) / 2 * W, hy = (1 - Hk.ny) / 2 * Hh;
-    if (hp.ok) {
-      const vx = hx - hp.x, vy = hy - hp.y;
-      hp.vx += (vx - hp.vx) * 0.35; hp.vy += (vy - hp.vy) * 0.35;
-      const hs = Math.hypot(hp.vx, hp.vy);
-      if (hs > 0.3 * dpr) { // 손이 움직일 때만
-        const r = Math.sqrt(R2) * 2.2, i0 = Math.max(0, ((hx - r) / cs) | 0), i1 = Math.min(gw - 1, ((hx + r) / cs) | 0);
-        const j0 = Math.max(0, ((hy - r) / cs) | 0), j1 = Math.min(gh - 1, ((hy + r) / cs) | 0);
-        const tx = hp.vx * 0.5, ty = hp.vy * 0.5;
-        for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
-          const c = j * gw + i, dx = (i + 0.5) * cs - hx, dy = (j + 0.5) * cs - hy;
-          const f = 0.35 * Math.exp(-(dx * dx + dy * dy) / R2);
-          if (f < 0.003) continue;
-          let fx = DF[c * 2] + (tx - DF[c * 2]) * f, fy = DF[c * 2 + 1] + (ty - DF[c * 2 + 1]) * f;
-          const m = Math.hypot(fx, fy); if (m > mMax) { fx *= mMax / m; fy *= mMax / m; }
-          DF[c * 2] = fx; DF[c * 2 + 1] = fy;
-        }
-      }
-    }
-    hp.x = hx; hp.y = hy; hp.ok = true;
-  }
-  const ink = hand.diagramInk;
-  ctx.strokeStyle = ink; ctx.fillStyle = ink; ctx.lineCap = 'butt';
   const lw = Math.max(1, dpr * 0.8) * hand.diagramWeight;
-  // 격자 십자 표시 (빈 공기)
-  ctx.strokeStyle = hand.diagramFlowInk;
-  ctx.globalAlpha = dA(t, 0.14); ctx.lineWidth = lw * 0.7; ctx.beginPath();
-  const cr = 1.8 * dpr;
-  for (let j = 2; j < gh; j += 4) for (let i = 2; i < gw; i += 4) { const x = i * cs, y = j * cs; ctx.moveTo(x - cr, y); ctx.lineTo(x + cr, y); ctx.moveTo(x, y - cr); ctx.lineTo(x, y + cr); }
+  ctx.strokeStyle = hand.diagramInk; ctx.lineCap = 'butt';
+  ctx.globalAlpha = dA(t, 0.6); ctx.lineWidth = lw; ctx.beginPath();
+  for (let i = 0; i < n; i += 11) {
+    if (!DOK[i]) continue;
+    const vx = DVX[i], vy = DVY[i], sp = Math.hypot(vx, vy);
+    if (sp < 0.2 * dpr) continue;
+    const ux = vx / sp, uy = vy / sp, len = Math.min(22 * dpr, 6 * dpr + sp * 4);
+    const ex = DSX[i] + ux * len, ey = DSY[i] + uy * len;
+    ctx.moveTo(DSX[i], DSY[i]); ctx.lineTo(ex, ey); arrowHead(ctx, ex, ey, ux, uy, 3 * dpr);
+  }
   ctx.stroke();
-  if (hand.diagramFlow) {
-    // 흐름 선 격자: 화면 전체에 깔림 (손이 지나간 자리는 길고 그 방향으로)
-    ctx.globalAlpha = dA(t, 0.32); ctx.lineWidth = lw * 0.7; ctx.beginPath();
-    for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
-      const c = j * gw + i, fx = DF[c * 2], fy = DF[c * 2 + 1], sp = Math.hypot(fx, fy);
-      if (sp < 0.01 * dpr) continue;
-      const len = THREE.MathUtils.clamp(sp * 5, cs * 0.3, cs * 0.7), ux = fx / sp, uy = fy / sp; // 칸 안에 들어가는 짧은 선
-      const x = (i + 0.5) * cs - ux * len / 2, y = (j + 0.5) * cs - uy * len / 2, ex = x + ux * len, ey = y + uy * len;
-      ctx.moveTo(x, y); ctx.lineTo(ex, ey); // 대기 흐름은 화살촉 없는 선 (개체 화살표와 구분)
-    }
-    ctx.stroke();
-  }
-  ctx.strokeStyle = ink; ctx.lineWidth = lw;
-  // 개체: 작은 점 (새를 점으로만 보여줄 때만. 기본은 3D 새가 그대로 보이므로 점은 그리지 않음)
-  if (hand.diagramHideBirds) {
-    ctx.globalAlpha = dA(t, 0.55);
-    const ds = Math.max(2, 2.2 * dpr);
-    for (let i = 0; i < n; i++) if (DOK[i]) ctx.fillRect(DSX[i] - ds / 2, DSY[i] - ds / 2, ds, ds);
-  }
-  // 일부 개체의 진행 방향 화살표
-  if (hand.diagramArrows) {
-    ctx.globalAlpha = dA(t, 0.6); ctx.lineWidth = lw; ctx.beginPath();
-    for (let i = 0; i < n; i += 11) {
-      if (!DOK[i]) continue;
-      const vx = DVX[i], vy = DVY[i], sp = Math.hypot(vx, vy);
-      if (sp < 0.2 * dpr) continue;
-      const ux = vx / sp, uy = vy / sp, len = Math.min(22 * dpr, 6 * dpr + sp * 4);
-      const ex = DSX[i] + ux * len, ey = DSY[i] + uy * len;
-      ctx.moveTo(DSX[i], DSY[i]); ctx.lineTo(ex, ey); arrowHead(ctx, ex, ey, ux, uy, 3 * dpr);
-    }
-    ctx.stroke();
-  }
-  ctx.font = `${9 * dpr}px ui-monospace, Menlo, monospace`; ctx.textBaseline = 'middle';
   ctx.globalAlpha = 1;
 }
 function drawStageHands(dt) {
@@ -2017,7 +2035,7 @@ function drawStageHands(dt) {
   const dWant = hand.diagram && handIsActive() && (hand.ghostDiagram || !ghostDriving()) ? 1 : 0;
   diag.t += (dWant - diag.t) * Math.min(1, dt * (dWant ? 2.2 + catchP * 10 : 1.2));
   if (diag.t < 0.003) { diag.t = 0; diag.init = false; }
-  let any = diag.t > 0;
+  let any = diag.t > 0 && hand.diagramArrows; // 다이어그램에 그릴 것이 없으면 캔버스를 건드리지 않음
   for (let c = 0; c < 2; c++) {
     const H = HANDS[c], on = hand.skeleton && handOnK(c, now);
     H.skOp += ((on ? 1 : 0) - H.skOp) * Math.min(1, dt * (on ? 4 : 1.5));
@@ -2380,12 +2398,13 @@ skyCtl.push(
 applySky();
 
 // ---- 성능 (전시용 Mac mini 점검) ----
-const perfInfo = { fps: 60, cpuMs: 0, fpsText: '', cpuText: '', pixelRatio: Math.min(devicePixelRatio, 2) };
+const perfInfo = { fps: 60, cpuMs: 0, fpsText: '', cpuText: '', pixelRatio: PR0 };
 const fP = gui.addFolder('성능');
 fP.add(perfInfo, 'fpsText').name('초당 프레임').listen().disable();
 fP.add(perfInfo, 'cpuText').name('프레임당 계산').listen().disable();
 fP.add(perfInfo, 'pixelRatio', { '1 (가장 가벼움)': 1, '1.5': 1.5, '2 (레티나 선명)': 2 }).name('렌더 해상도').onChange((v) => {
   renderer.setPixelRatio(v); renderer.setSize(innerWidth, innerHeight); applySky();
+  try { localStorage.setItem('flock.pr', String(v)); } catch {}
 });
 fP.close();
 
@@ -2410,13 +2429,10 @@ fH.addColor(hand, 'leaderColor').name('연결선·리더 색');
 fH.add(hand, 'preview').name('카메라 미리보기').onChange((v) => { handWrap.style.display = v && handVideo ? 'block' : 'none'; });
 fH.add(hand, 'skeleton').name('손 관절 표시 (화면)');
 fH.add(hand, 'diagram').name('손 조종 시 흐름 다이어그램 화면');
-fH.add(hand, 'diagramFlow').name('다이어그램: 대기의 흐름');
 fH.add(hand, 'diagramArrows').name('다이어그램: 개체 방향 화살표');
 fH.addColor(hand, 'diagramInk').name('다이어그램: 새·글자 색');
-fH.addColor(hand, 'diagramFlowInk').name('다이어그램: 대기 흐름 선 색');
 fH.add(hand, 'diagramStrength', 0.5, 4, 0.1).name('다이어그램 선 진하기');
 fH.add(hand, 'diagramWeight', 0.5, 4, 0.1).name('다이어그램 선 굵기');
-fH.add(hand, 'diagramHideBirds').name('다이어그램: 새를 점으로만');
 fH.add(hand, 'ghost').name('손이 없으면 유령 손 시범');
 fH.add(hand, 'ghostIdle', 3, 120, 1).name('유령 손: 손이 없어진 뒤 처음 나올 때까지 (초)');
 fH.add(hand, 'ghostShow', 3, 40, 1).name('유령 손: 한 번 보여주는 시간 (초)');
@@ -2471,7 +2487,7 @@ function frame(dt) {
   if (PROF) { prof.sim += t1 - t0; prof.inst += performance.now() - t1; prof.n++; }
 }
 if (location.search.includes('debug')) window.__flock = {
-  P, V, ACC, mesh, params, camera, aAngle, aType, mouse, dims, choreo, prof, hand, HANDS, hGrp, applyHandLandmarks, fly, flySpawn, flySweep, ghost, sky, skyLive, liveSkyAt, updateLiveSky, noteRealHand, getCatch: () => catchP, layerRGB, links, lkLines,
+  P, V, ACC, mesh, params, camera, renderer, scene, sctx, drawStageHands, startHandWorker, getHandWorker: () => handWorker, aAngle, aType, mouse, dims, choreo, prof, hand, HANDS, hGrp, applyHandLandmarks, fly, flySpawn, flySweep, ghost, sky, skyLive, liveSkyAt, updateLiveSky, noteRealHand, getCatch: () => catchP, layerRGB, links, lkLines,
   // 검증용: 고정 dt로 n프레임 진행
   step(n, dt = 1 / 60) { for (let k = 0; k < n; k++) frame(dt); },
 };
@@ -2486,12 +2502,7 @@ renderer.setAnimationLoop(() => {
   placeLights();
   updateSky(dt);
   frame(dt);
-  // 흐름 다이어그램이 켜지면 3D 새(와 연결선)는 감추고, 점·화살표로만 보여줌. 하늘은 그대로
-  const dgHide = hand.diagramHideBirds && diag.t > 0.45;
-  const vis = dgHide ? [mesh.visible, lkLines.visible, ...rings.map((r) => r.visible)] : null;
-  if (dgHide) { mesh.visible = lkLines.visible = false; rings.forEach((r) => (r.visible = false)); }
   renderer.render(scene, camera);
-  if (dgHide) { mesh.visible = vis[0]; lkLines.visible = vis[1]; rings.forEach((r, i) => (r.visible = vis[2 + i])); }
   // 성능 표시 (부드럽게 평균)
   if (raw > 0) perfInfo.fps += (1 / raw - perfInfo.fps) * 0.05;
   perfInfo.cpuMs += (performance.now() - t0 - perfInfo.cpuMs) * 0.05;
