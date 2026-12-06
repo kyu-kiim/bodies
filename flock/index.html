@@ -7,7 +7,7 @@
 <style>
   html, body { margin: 0; height: 100%; background: #cdcbcb; overflow: hidden; }
   canvas { display: block; }
-  body.hide-ui .lil-gui, body.hide-ui #toast, body.hide-ui #handPreview { display: none !important; }
+  body.hide-ui #toast, body.hide-ui #handPreview { display: none !important; }
   body.hide-ui { cursor: none; }
   #toast {
     position: fixed; left: 50%; bottom: 36px; transform: translateX(-50%);
@@ -29,7 +29,6 @@
 <script type="module">
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import GUI from 'three/addons/libs/lil-gui.module.min.js';
 
 // =====================================================================
 // 파라미터
@@ -113,7 +112,7 @@ Object.assign(params, PRESETS[params.model]);
 // =====================================================================
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
 // 최적화: 기본 렌더 해상도 1배 (레티나 2배는 픽셀 수가 4배). 성능 폴더에서 바꾸면 기억함
-const PR0 = Number(localStorage.getItem('flock.pr')) || 1;
+const PR0 = 1; // 렌더 해상도 1배 고정 (메뉴 없음)
 renderer.setPixelRatio(PR0);
 renderer.setSize(innerWidth, innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -201,11 +200,10 @@ function updateLiveSky(force) {
   const { o, el } = liveSkyAt(d);
   Object.assign(sky, o);
   skyLive.info = `해 높이 ${el.toFixed(1)}°` + (el < -6 ? ' (황혼 유지)' : '');
-  if (typeof skyCtl !== 'undefined') skyCtl.forEach((c) => c.updateDisplay());
   applySky();
 }
 const sky = { enabled: true, live: true, preset: '노을', ...SKY_PRESETS['노을'], sunX: 0.9, sunY: 0.92, cloudSpeed: 1, hazeNear: 0.55, hazeFar: 1.6 };
-try { const { style, risoAuto, paper, inkA, inkB, dot, misreg, grain, contrast, ink, ...keep } = JSON.parse(localStorage.getItem('flock.sky') || '{}'); Object.assign(sky, keep); } catch {}
+try { localStorage.removeItem('flock.sky'); localStorage.removeItem('flock.pr'); } catch {} // 메뉴가 없으므로 예전에 저장한 설정은 쓰지 않음
 const SKY_U = {
   uZen: { value: new THREE.Color() }, uHor: { value: new THREE.Color() }, uSun: { value: new THREE.Color() }, uCloudCol: { value: new THREE.Color() },
   uSunPos: { value: new THREE.Vector2() }, uSunSize: { value: 0.2 }, uSunGlow: { value: 1 }, uCloud: { value: 0.4 }, uSkyT: { value: 0 }, uYaw: { value: 0 },
@@ -269,7 +267,6 @@ function applySky() {
   SKY_U.uHaze.value = sky.haze;
   SKY_U.uBgLin.value.set(params.background);
   if (typeof setBgMode === 'function') setBgMode();
-  try { localStorage.setItem('flock.sky', JSON.stringify(sky)); } catch {}
 }
 let liveSkyT = 0;
 function updateSky(dt) {
@@ -632,7 +629,7 @@ const hand = {
   links: true,           // 리더(손)와 개체들을 잇는 직선 그물
   linkOpacity: 0.9,
   linkWidth: 1,          // 연결선 굵기 (px)
-  leaderColor: '#2bff6e',// 연결선·리더 원 색 (네온 그린 하나로 통일)
+  leaderColor: '#16171d',// 연결선·리더 원·손 관절 색 (네온 대신 차분한 먹색)
   ringRadius: 9,         // 리더 원 반지름 (px, 고정)
   ring: true,            // 리더 바깥 테두리 원
   skeleton: true,        // 인식된 손을 관절 모양(점+뼈대)으로 새 화면 위에 표시
@@ -2188,7 +2185,6 @@ function reassignTypes() {
   }
   aType.needsUpdate = true;
   fillNeonColors();
-  typeControllers.forEach((c) => c.updateDisplay());
 }
 async function setTypeImage(index, file) {
   if (!file) return;
@@ -2265,103 +2261,8 @@ function toast(msg, isError = false) {
 }
 
 // =====================================================================
-// GUI
+// 설정 메뉴 없음 — 값은 코드의 기본값을 그대로 씀. 앞면 이미지는 화면에 끌어다 놓기로 교체
 // =====================================================================
-const gui = new GUI({ title: 'Spread Flock' });
-const fS = gui.addFolder('크기 · 간격');
-fS.add(params, 'scale', 0.1, 2, 0.01).name('스프레드 크기').onChange(rescaleSpace);
-fS.add(params, 'spacing', 0.5, 5, 0.01).name('개체 간격').onChange(rescaleSpace);
-
-const fF = gui.addFolder('군집');
-function applyPreset(m) {
-  Object.assign(params, PRESETS[m]);
-  rescaleSpace();
-  for (let i = 0; i < MAX; i++) resetBoid(i);
-  mesh.count = params.count;
-  gui.controllersRecursive().forEach((c) => c.updateDisplay());
-}
-fF.add(params, 'model', { '머머레이션 (찌르레기)': 'murmur', '기존 bodies 모델': 'bodies' }).name('모델').onChange(applyPreset);
-fF.add(params, 'topoK', 1, 16, 1).name('[머머] 반응하는 이웃 수 k');
-fF.add(params, 'sepRadius', 1, 40, 0.5).name('[머머] 분리 거리 (px)');
-fF.add(params, 'flatten', 0, 2, 0.01).name('[머머] 납작함 (0=둥근 덩어리)').listen();
-fF.add(params, 'flattenAuto').name('[머머] 납작함 자동 변화');
-fF.add(params, 'flattenMin', 0, 2, 0.01).name('[머머] 납작함 최소');
-fF.add(params, 'flattenMax', 0, 2, 0.01).name('[머머] 납작함 최대');
-fF.add(params, 'flattenPeriod', 4, 120, 1).name('[머머] 납작함 주기 (초)');
-fF.add(params, 'blindAngle', 0, 180, 1).name('[머머] 뒤쪽 사각 (°)');
-fF.add(params, 'count', 1, MAX, 1).name('개체 수').onChange((v) => {
-  for (let i = mesh.count; i < v; i++) resetBoid(i); // 새로 생긴 개체는 원본처럼 임의 위치에서 시작
-  mesh.count = v;
-});
-fF.add(params, 'maxSpeed', 0, 20, 0.1).name('이동 속도 (maxSpeed)');
-fF.add(params, 'minSpeed', 0, 10, 0.1).name('최소 속도 (minSpeed)');
-fF.add(params, 'maxForce', 0, 2, 0.01).name('최대 회전 속도 (maxForce)');
-fF.add(params, 'separation', 0, 5, 0.01).name('분리 강도');
-fF.add(params, 'alignment', 0, 5, 0.01).name('정렬 강도');
-fF.add(params, 'bias', 1, 3, 0.01).name('정렬 편향 (bias)');
-fF.add(params, 'cohesion', 0, 5, 0.01).name('응집 강도');
-fF.add(params, 'vision', 10, 200, 1).name('주변 인식 반경 (vision)');
-fF.add(params, 'drag', 0, 0.1, 0.001).name('감쇠 (drag)');
-fF.add(params, 'noise', 0, 5, 0.01).name('노이즈 (noise)');
-fF.add(params, 'accuracyPower', 0, 10, 1).name('이웃 표본 2^n (10=전부)');
-fF.add(params, 'space', 0.3, 2, 0.01).name('활동 공간 크기 (1 = 화면)').onChange(rescaleSpace);
-fF.add(params, 'bounce').name('경계에서 튕김 (끄면 반대편으로)');
-fF.add({ f() { for (let i = 0; i < MAX; i++) resetBoid(i); } }, 'f').name('다시 흩뿌리기');
-
-const fC = gui.addFolder('군무 (손이 없을 때)');
-fC.add(params, 'choreo').name('군무 켜기');
-fC.add(params, 'choreoIdle', 0.5, 20, 0.5).name('손이 사라진 뒤 (초)');
-fC.add(params, 'choreoStrength', 0, 3, 0.01).name('모이는 힘');
-fC.add(params, 'choreoSpeed', 0, 4, 0.01).name('리더 속도');
-fC.add(params, 'choreoRange', 0, 1, 0.01).name('움직임 범위');
-fC.add(params, 'choreoTrail', 0, 15, 0.1).name('꼬리 길이 (늘어짐)');
-fC.add(params, 'choreoVertical', 0, 1, 0.01).name('위아래 이동 (0=수평 비행)');
-fC.add(params, 'choreoDepth', 0, 1, 0.01).name('카메라 쪽으로 다가옴');
-fC.add(params, 'choreoSplit', 0, 2, 0.01).name('펼침·갈라짐 (리더 2)');
-fC.add(params, 'choreoSwirl', 0, 2, 0.01).name('소용돌이');
-fC.add(params, 'choreoBreath', 0, 60, 1).name('모임·흩어짐 주기 (초, 0=끔)');
-
-const fW = gui.addFolder('날갯짓');
-fW.add(params, 'maxAngle', 0, 85, 1).name('최대 접힘 각도 (°)');
-fW.add(params, 'frequency', 0, 5, 0.01).name('날갯짓 빈도 (Hz)');
-fW.add(params, 'phaseVar', 0, 1, 0.01).name('개체별 위상 차이');
-fW.add(params, 'freqVar', 0, 0.8, 0.01).name('개체별 속도 편차');
-fW.add(params, 'sync', 0, 1, 0.01).name('동기화 정도');
-fW.add(params, 'upDownBias', 0, 0.5, 0.01).name('위/아래 비대칭');
-
-const fT = gui.addFolder('앞면 타입');
-const typeControllers = [];
-TYPE_LETTERS.forEach((letter, i) => {
-  typeControllers.push(fT.add(slots[i], 'name').name(`${letter}`).disable());
-  fT.add({ f() { pickType(i); } }, 'f').name(`${letter} 업로드 / 교체`);
-});
-fT.add({ f() { slots.forEach((_, i) => { if (slots[i].loaded) clearType(i); }); } }, 'f').name('모두 제거 (기본색으로)');
-// D–F는 접어 둔 느낌으로: 처음엔 A–C만 보이도록 GUI 간결화
-fT.controllers.forEach((c, k) => { if (k >= 6 && k < 12) c.hide(); });
-fT.add({ more: false }, 'more').name('D–F 타입 보기').onChange((v) => {
-  fT.controllers.forEach((c, k) => { if (k >= 6 && k < 12) (v ? c.show() : c.hide()); });
-});
-
-const fV = gui.addFolder('시각 요소');
-fV.add(params, 'light', 0, 2, 0.01).name('조명 강도').onChange(applyLight);
-fV.add(params, 'foldShade', 0, 1, 0.01).name('접힐 때 그늘 진하기').onChange(applyLight);
-fV.add(params, 'silhouette', 0, 1, 0.01).name('실루엣 (1=어두운 새, 0=텍스처 색)').onChange(applyLight);
-fV.addColor(params, 'silColor').name('실루엣 색').onChange(applyLight);
-fV.addColor(params, 'background').name('배경색 (하늘을 끄면)').onChange((v) => { bgColor.set(v); applySky(); });
-fV.add(camera, 'fov', 10, 100, 1).name('카메라 원근감 (FOV)').onChange(() => { camera.updateProjectionMatrix(); rescaleSpace(); });
-fV.add({ f() { camera.position.copy(DEFAULT_CAM); controls.target.set(0, 0, 0); } }, 'f').name('카메라 초기화');
-fV.add(fly, 'on').name('가까이 오는 작은 무리');
-fV.add(fly, 'every', 3, 90, 1).name('가까이: 평균 몇 초마다');
-fV.add(fly, 'max', 1, 4, 1).name('가까이: 동시에 최대 몇 무리');
-fV.add(fly, 'near', 0.05, 0.6, 0.01).name('가까이: 거리 (작을수록 크게)');
-fV.add(fly, 'speed', 0.3, 3, 0.05).name('가까이: 빠르기');
-fV.add({ f() { flySpawn(); } }, 'f').name('가까이: 지금 한 무리');
-fV.add(stamp, 'on').name('웹캠 위 날짜·시간').onChange(updateStamp);
-fV.addColor(stamp, 'color').name('탐조 날짜 글자 색').onChange(updateStamp);
-fV.add(fly, 'sweep').name('무리 전체가 화면을 덮으며 지나감');
-fV.add(fly, 'sweepEvery', 5, 300, 1).name('덮기: 평균 몇 초마다');
-fV.add({ f() { if (!fly.list.some((g) => g.kind === 'sweep')) flySweep(); } }, 'f').name('덮기: 지금');
-
 const bgColor = scene.background;
 try { indexedDB.deleteDatabase('spread-flock'); localStorage.removeItem('flock.skyImg'); } catch {} // 예전 버전의 배경 이미지·HDRI 정리
 // 배경: 하늘 (끄면 배경색)
@@ -2370,81 +2271,9 @@ function setBgMode() {
   SKY_U.uSkyOn.value = sky.enabled ? 1 : 0;
   scene.background = sky.enabled ? null : bgColor;
 }
-const fSky = fV.addFolder('하늘');
-const skyCtl = [];
-fSky.add(sky, 'enabled').name('하늘 켜기 (끄면 배경색)').onChange(applySky);
-const liveCtl = fSky.add(sky, 'live').name('실시간 하늘 (한국 시간)').onChange((v) => { if (v) updateLiveSky(); else applySky(); });
-fSky.add(skyLive, 'hour', -1, 24, 0.25).name('시각 미리보기 (-1=지금)').onChange(() => { liveSkyT = 0; });
-fSky.add(skyLive, 'info').name('실시간 상태').listen().disable();
-fSky.add(sky, 'preset', Object.keys(SKY_PRESETS)).name('하늘 프리셋').onChange((v) => {
-  sky.live = false; liveCtl.updateDisplay();
-  Object.assign(sky, SKY_PRESETS[v]); skyCtl.forEach((c) => c.updateDisplay()); applySky();
-});
-skyCtl.push(
-  fSky.addColor(sky, 'zenith').name('위쪽 하늘색').onChange(applySky),
-  fSky.addColor(sky, 'horizon').name('지평선 색').onChange(applySky),
-  fSky.addColor(sky, 'sun').name('해 빛 색').onChange(applySky),
-  fSky.add(sky, 'sunGlow', 0, 2, 0.01).name('해 번짐 세기').onChange(applySky),
-  fSky.add(sky, 'sunSize', 0.05, 0.6, 0.01).name('해 번짐 크기').onChange(applySky),
-  fSky.add(sky, 'sunX', 0, 1, 0.01).name('해 위치 가로').onChange(applySky),
-  fSky.add(sky, 'sunY', 0, 1.2, 0.01).name('해 위치 세로').onChange(applySky),
-  fSky.add(sky, 'cloud', 0, 1, 0.01).name('구름 양').onChange(applySky),
-  fSky.addColor(sky, 'cloudColor').name('구름 색').onChange(applySky),
-  fSky.add(sky, 'cloudSpeed', 0, 5, 0.1).name('구름 흐르는 속도').onChange(applySky),
-  fSky.add(sky, 'haze', 0, 1, 0.01).name('헤이즈 (먼 개체 옅게)').onChange(applySky),
-  fSky.add(sky, 'hazeNear', 0.2, 1.5, 0.01).name('헤이즈 시작 거리').onChange(applySky),
-  fSky.add(sky, 'hazeFar', 0.6, 2.5, 0.01).name('헤이즈 끝 거리').onChange(applySky),
-);
 applySky();
-
-// ---- 성능 (전시용 Mac mini 점검) ----
 const perfInfo = { fps: 60, cpuMs: 0, fpsText: '', cpuText: '', pixelRatio: PR0 };
-const fP = gui.addFolder('성능');
-fP.add(perfInfo, 'fpsText').name('초당 프레임').listen().disable();
-fP.add(perfInfo, 'cpuText').name('프레임당 계산').listen().disable();
-fP.add(perfInfo, 'pixelRatio', { '1 (가장 가벼움)': 1, '1.5': 1.5, '2 (레티나 선명)': 2 }).name('렌더 해상도').onChange((v) => {
-  renderer.setPixelRatio(v); renderer.setSize(innerWidth, innerHeight); applySky();
-  try { localStorage.setItem('flock.pr', String(v)); } catch {}
-});
-fP.close();
-
-const fH = gui.addFolder('손 인식 (MediaPipe)');
-fH.add(hand, 'enabled').name('카메라로 손 인식 (C)').onChange((v) => (v ? startHand() : stopHand()));
-fH.add(hand, 'status').name('상태').listen().disable();
-fH.add(hand, 'openText').name('손끝 퍼짐').listen().disable();
-fH.add(hand, 'follow', 0, 3, 0.01).name('손 따라가는 힘');
-fH.add(hand, 'pointing', 0, 2, 0.01).name('가리키는 방향 반영');
-fH.add(hand, 'reach', 1, 2, 0.01).name('손 이동 → 화면 범위');
-fH.add(hand, 'gatherR', 0.01, 0.4, 0.01).name('주먹: 모이는 반경');
-fH.add(hand, 'spreadR', 0.1, 1, 0.01).name('편 손: 퍼지는 반경');
-fH.add(hand, 'fistAt', 0.3, 1.5, 0.01).name('주먹 기준값');
-fH.add(hand, 'openAt', 1, 3, 0.01).name('편 손 기준값');
-fH.add(hand, 'speedBoost', 1, 3, 0.05).name('손 조종 중 속도 배율');
-fH.add(hand, 'randomness', 0, 1, 0.01).name('리더와의 상호작용 무작위');
-fH.add(hand, 'links').name('리더 연결선');
-fH.add(hand, 'linkOpacity', 0, 1, 0.01).name('연결선 진하기');
-fH.add(hand, 'linkWidth', 0.5, 6, 0.1).name('연결선 굵기 (px)');
-fH.add(hand, 'ring').name('리더 테두리 원');
-fH.addColor(hand, 'leaderColor').name('연결선·리더 색');
-fH.add(hand, 'preview').name('카메라 미리보기').onChange((v) => { handWrap.style.display = v && handVideo ? 'block' : 'none'; });
-fH.add(hand, 'skeleton').name('손 관절 표시 (화면)');
-fH.add(hand, 'diagram').name('손 조종 시 흐름 다이어그램 화면');
-fH.add(hand, 'diagramArrows').name('다이어그램: 개체 방향 화살표');
-fH.addColor(hand, 'diagramInk').name('다이어그램: 새·글자 색');
-fH.add(hand, 'diagramStrength', 0.5, 4, 0.1).name('다이어그램 선 진하기');
-fH.add(hand, 'diagramWeight', 0.5, 4, 0.1).name('다이어그램 선 굵기');
-fH.add(hand, 'ghost').name('손이 없으면 유령 손 시범');
-fH.add(hand, 'ghostIdle', 3, 120, 1).name('유령 손: 손이 없어진 뒤 처음 나올 때까지 (초)');
-fH.add(hand, 'ghostShow', 3, 40, 1).name('유령 손: 한 번 보여주는 시간 (초)');
-fH.add(hand, 'ghostRest', 5, 300, 5).name('유령 손: 다시 나오기까지 쉬는 시간 (초)');
-fH.add(hand, 'ghostOpacity', 0.1, 1, 0.05).name('유령 손: 투명도');
-fH.add(hand, 'ghostDiagram').name('유령 손: 다이어그램도 보여줌');
-fH.add(hand, 'catchBoost', 0, 3, 0.1).name('손이 잡힌 순간 반응 세기');
-fH.add(hand, 'catchSeconds', 0.3, 4, 0.1).name('손이 잡힌 순간 반응 시간');
-fH.add(hand, 'skeletonScale', 0.3, 3, 0.05).name('손 관절 크기 (화면)');
 if (hand.enabled) startHand(); // 기본: 시작하자마자 카메라 손 인식
-
-fV.close();
 
 // =====================================================================
 // 키 / 리사이즈 / 루프
@@ -2452,7 +2281,7 @@ fV.close();
 addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT') return;
   if (e.key === 'h' || e.key === 'H') document.body.classList.toggle('hide-ui');
-  if (e.key === 'c' || e.key === 'C') { hand.enabled = !hand.enabled; hand.enabled ? startHand() : stopHand(); gui.controllersRecursive().forEach((c) => c.updateDisplay()); }
+  if (e.key === 'c' || e.key === 'C') { hand.enabled = !hand.enabled; hand.enabled ? startHand() : stopHand(); }
   if (e.key === 'f' || e.key === 'F') {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
     else document.exitFullscreen?.();
@@ -2487,7 +2316,7 @@ function frame(dt) {
   if (PROF) { prof.sim += t1 - t0; prof.inst += performance.now() - t1; prof.n++; }
 }
 if (location.search.includes('debug')) window.__flock = {
-  P, V, ACC, mesh, params, camera, renderer, scene, sctx, drawStageHands, startHandWorker, getHandWorker: () => handWorker, aAngle, aType, mouse, dims, choreo, prof, hand, HANDS, hGrp, applyHandLandmarks, fly, flySpawn, flySweep, ghost, sky, skyLive, liveSkyAt, updateLiveSky, noteRealHand, getCatch: () => catchP, layerRGB, links, lkLines,
+  P, V, ACC, mesh, params, perfInfo, camera, renderer, scene, sctx, drawStageHands, startHandWorker, getHandWorker: () => handWorker, aAngle, aType, mouse, dims, choreo, prof, hand, HANDS, hGrp, applyHandLandmarks, fly, flySpawn, flySweep, ghost, sky, skyLive, liveSkyAt, updateLiveSky, noteRealHand, getCatch: () => catchP, layerRGB, links, lkLines,
   // 검증용: 고정 dt로 n프레임 진행
   step(n, dt = 1 / 60) { for (let k = 0; k < n; k++) frame(dt); },
 };
