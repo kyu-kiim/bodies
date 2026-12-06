@@ -629,7 +629,7 @@ const hand = {
   links: true,           // 리더(손)와 개체들을 잇는 직선 그물
   linkOpacity: 0.9,
   linkWidth: 1,          // 연결선 굵기 (px)
-  leaderColor: '#16171d',// 연결선·리더 원·손 관절 색 (네온 대신 차분한 먹색)
+  leaderColor: '#2bff6e',// 연결선·리더 원·손 관절 색 (네온 그린)
   ringRadius: 9,         // 리더 원 반지름 (px, 고정)
   ring: true,            // 리더 바깥 테두리 원
   skeleton: true,        // 인식된 손을 관절 모양(점+뼈대)으로 새 화면 위에 표시
@@ -739,8 +739,10 @@ function drawSkeleton(ctx, pt, col, lw, r) {
   ctx.beginPath();
   for (const [a, b] of HAND_BONES) { const A = pt(a), B = pt(b); ctx.moveTo(A[0], A[1]); ctx.lineTo(B[0], B[1]); }
   ctx.stroke();
-  ctx.fillStyle = '#fff'; ctx.lineWidth = Math.max(1, lw * 0.8);
-  for (let j = 0; j < 21; j++) { const A = pt(j); ctx.beginPath(); ctx.arc(A[0], A[1], r, 0, TAU); ctx.fill(); ctx.stroke(); }
+  // 관절: 같은 색의 단색 점 (흰 심 + 테두리로 빛나 보이던 효과 없앰)
+  ctx.fillStyle = col; ctx.beginPath();
+  for (let j = 0; j < 21; j++) { const A = pt(j); ctx.moveTo(A[0] + r * 0.7, A[1]); ctx.arc(A[0], A[1], r * 0.7, 0, TAU); }
+  ctx.fill();
 }
 
 async function startHand() {
