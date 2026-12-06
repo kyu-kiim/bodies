@@ -696,7 +696,7 @@ function startHandWorker() {
     w.postMessage({ type: 'init' });
   });
 }
-// 왼쪽 아래 웹캠 미리보기 + 크기 조절 버튼 (− / +), 크기는 이 브라우저에 기억
+// 왼쪽 아래 웹캠 미리보기 (글자·버튼 없이 영상과 손 관절만)
 const handWrap = document.createElement('div');
 handWrap.id = 'handPreview';
 handWrap.style.cssText = 'position:fixed;left:12px;bottom:12px;display:none;z-index:5';
@@ -705,26 +705,13 @@ handCanvas.style.cssText = 'display:block;border-radius:6px;opacity:.95;backgrou
 handWrap.appendChild(handCanvas);
 const PV_SIZES = [128, 192, 256, 320, 400, 480, 640];
 let pvIdx = 3; // 기본 320px: 자기 모습이 비친다는 걸 알아챌 만큼 (거울)
-try { const v = +localStorage.getItem('flock.previewSize'); if (v >= 0 && v < PV_SIZES.length && localStorage.getItem('flock.previewSize') !== null) pvIdx = v; } catch {}
+try { localStorage.removeItem('flock.previewSize'); } catch {} // 크기 버튼 없음 → 늘 기본 크기
 function setPreviewSize(i) {
   pvIdx = THREE.MathUtils.clamp(i, 0, PV_SIZES.length - 1);
   const w = PV_SIZES[pvIdx], h = Math.round(w * 0.75), dpr = Math.min(2, devicePixelRatio || 1);
   handCanvas.style.width = w + 'px'; handCanvas.style.height = h + 'px';
   handCanvas.width = Math.round(w * dpr); handCanvas.height = Math.round(h * dpr);
-  try { localStorage.setItem('flock.previewSize', String(pvIdx)); } catch {}
 }
-const pvBar = document.createElement('div');
-pvBar.style.cssText = 'position:absolute;top:4px;right:4px;display:flex;gap:4px;opacity:.45;transition:opacity .2s';
-handWrap.addEventListener('pointerenter', () => (pvBar.style.opacity = '1'));
-handWrap.addEventListener('pointerleave', () => (pvBar.style.opacity = '.45'));
-for (const [txt, d, tip] of [['−', -1, '미리보기 작게'], ['+', 1, '미리보기 크게']]) {
-  const b = document.createElement('button');
-  b.textContent = txt; b.title = tip; b.setAttribute('aria-label', tip);
-  b.style.cssText = 'width:24px;height:24px;padding:0;border:0;border-radius:4px;background:rgba(0,0,0,.6);color:#fff;font:16px/24px sans-serif;cursor:pointer';
-  b.addEventListener('click', (e) => { e.stopPropagation(); setPreviewSize(pvIdx + d); });
-  pvBar.appendChild(b);
-}
-handWrap.appendChild(pvBar);
 document.body.appendChild(handWrap);
 setPreviewSize(pvIdx);
 const hctx = handCanvas.getContext('2d');
@@ -831,12 +818,6 @@ function drawHandPreview(lms) {
   hctx.drawImage(handVideo, 0, 0, w, h);
   if (lm) for (const one of lm) drawSkeleton(hctx, (j) => [one[j].x * w, one[j].y * h], hand.leaderColor, 2 * s, 2.5 * s);
   hctx.restore();
-  const msg = lm ? `손 ${hand.openText}` : hand.status === WAIT ? '' : hand.status;
-  if (msg) {
-    hctx.fillStyle = 'rgba(0,0,0,.55)'; hctx.fillRect(0, h - 18 * s, w, 18 * s);
-    hctx.fillStyle = '#fff'; hctx.font = `${11 * s}px sans-serif`;
-    hctx.fillText(msg, 6 * s, h - 5 * s);
-  }
 }
 function updateHand() {
   if (!hand.enabled || !(handLM || handWorker) || !handVideo || handVideo.readyState < 2) return;
