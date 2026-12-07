@@ -110,7 +110,9 @@ Object.assign(params, PRESETS[params.model]);
 // =====================================================================
 // 렌더러 / 장면 / 카메라 / 조명
 // =====================================================================
-const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+// Math.hypot는 V8에서 느림 → 단순 제곱근 (값 범위상 넘침 걱정 없음)
+const hyp3 = (a, b, c) => Math.sqrt(a * a + b * b + c * c), hyp2 = (a, b) => Math.sqrt(a * a + b * b);
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
 // 최적화: 기본 렌더 해상도 1배 (레티나 2배는 픽셀 수가 4배). 성능 폴더에서 바꾸면 기억함
 const PR0 = 1; // 렌더 해상도 1배 고정 (메뉴 없음)
 renderer.setPixelRatio(PR0);
@@ -250,11 +252,41 @@ const SKY_GLSL = `
     c = mix(c, cc, cl * 0.7);
     return c;
   }`;
-const skyMat = new THREE.ShaderMaterial({
-  depthTest: false, depthWrite: false, uniforms: SKY_U,
-  vertexShader: `void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+// 최적화: 하늘(구름 노이즈 5겹)은 1/SKY_DS 해상도의 텍스처에 몇 프레임마다 한 번만 계산하고,
+// 화면에는 그 텍스처를 부드럽게 늘려 붙임. 그라데이션·구름이 원래 흐릿해서 눈으로는 차이가 없음
+const SKY_DS = 4, SKY_EVERY = 3;
+const skyRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false, stencilBuffer: false,
+  minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false });
+const skyRTRes = new THREE.Vector2(1, 1);
+const skyQuadVS = `void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+const skyGenMat = new THREE.ShaderMaterial({
+  depthTest: false, depthWrite: false, uniforms: { ...SKY_U, uRes: { value: skyRTRes } },
+  vertexShader: skyQuadVS,
   fragmentShader: `${SKY_GLSL}
-    void main() { gl_FragColor = vec4(skyCol(gl_FragCoord.xy), 1.0);
+    void main() { gl_FragColor = vec4(skyBase(gl_FragCoord.xy), 1.0); }`, // 선형 색 그대로 저장
+});
+const skyGenScene = new THREE.Scene(), skyGenCam = new THREE.Camera();
+const skyGenQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), skyGenMat);
+skyGenQuad.frustumCulled = false; skyGenScene.add(skyGenQuad);
+let skyGenN = 0;
+function renderSkyTexture() {
+  const W = Math.max(1, Math.ceil(SKY_U.uRes.value.x / SKY_DS)), H = Math.max(1, Math.ceil(SKY_U.uRes.value.y / SKY_DS));
+  const resized = skyRT.width !== W || skyRT.height !== H;
+  if (resized) { skyRT.setSize(W, H); skyRTRes.set(W, H); }
+  if (!resized && (skyGenN++ % SKY_EVERY)) return;
+  const prev = renderer.getRenderTarget();
+  renderer.setRenderTarget(skyRT); renderer.render(skyGenScene, skyGenCam); renderer.setRenderTarget(prev);
+}
+const skyMat = new THREE.ShaderMaterial({
+  depthTest: false, depthWrite: false,
+  uniforms: { uSkyTex: { value: skyRT.texture }, uRes: SKY_U.uRes, uSkyT: SKY_U.uSkyT },
+  vertexShader: skyQuadVS,
+  fragmentShader: `uniform sampler2D uSkyTex; uniform vec2 uRes; uniform float uSkyT;
+    float skyHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    void main() {
+      vec3 c = texture2D(uSkyTex, gl_FragCoord.xy / uRes).rgb;
+      c += (skyHash(gl_FragCoord.xy + fract(uSkyT)) - 0.5) / 255.0; // 계단 무늬 방지
+      gl_FragColor = vec4(c, 1.0);
       #include <colorspace_fragment>
     }`,
 });
@@ -276,6 +308,7 @@ function updateSky(dt) {
   renderer.getDrawingBufferSize(SKY_U.uRes.value);
   const L = camDist();
   SKY_U.uHazeN.value = L * sky.hazeNear; SKY_U.uHazeF.value = L * sky.hazeFar;
+  if (skyQuad.visible) renderSkyTexture();
 }
 function applyLight() {
   hemi.intensity = 0.35 * params.light;
@@ -335,6 +368,9 @@ texArray.needsUpdate = true;
 const material = new THREE.MeshStandardMaterial({
   color: 0xffffff, roughness: 1.0, metalness: 0.0, side: THREE.DoubleSide,
 });
+// 최적화: 실루엣 1(기본, 메뉴 없음)이면 결과가 실루엣 색으로 완전히 덮이므로
+// 조명(PBR) 계산과 텍스처 읽기를 셰이더에서 아예 빼버림 → 개체 픽셀당 GPU 비용 크게 감소
+if (params.silhouette >= 0.999) material.defines = { SIL_ONLY: '' };
 // 리더 개체: 색 고정 (조명·텍스처 없이 이 색 그대로)
 const LEADER_BODY = { value: new THREE.Color('#79fb0e') }, LEADER_IDX = { value: -1 }, LEADER_IDX2 = { value: -1 };
 material.onBeforeCompile = (shader) => {
@@ -401,11 +437,15 @@ material.onBeforeCompile = (shader) => {
       }
       if (vLead > 0.5) outgoingLight = uLeadCol;
       #include <opaque_fragment>`)
+    .replace('#include <lights_fragment_begin>', '#ifndef SIL_ONLY\n#include <lights_fragment_begin>')
+    .replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\n#endif')
     .replace('#include <map_fragment>', `
+      #ifndef SIL_ONLY
       if (gl_FrontFacing && vType > -0.5) {
         vec4 t = texture(uTexArr, vec3(vSpreadUv, floor(vType + 0.5)));
         diffuseColor.rgb *= t.rgb;
-      }`);
+      }
+      #endif`);
 };
 
 const mesh = new THREE.InstancedMesh(geometry, material, MAX);
@@ -534,7 +574,7 @@ function resetBoid(i) {
   randomDir(V, i3, params.minSpeed + Math.random() * (params.maxSpeed - params.minSpeed));
   ACC[i3] = ACC[i3 + 1] = ACC[i3 + 2] = 0;
   SV[i3] = V[i3]; SV[i3 + 1] = V[i3 + 1]; SV[i3 + 2] = V[i3 + 2];
-  const l = Math.hypot(V[i3], V[i3 + 1], V[i3 + 2]) || 1;
+  const l = hyp3(V[i3], V[i3 + 1], V[i3 + 2]) || 1;
   prevFwd[i3] = V[i3] / l; prevFwd[i3 + 1] = V[i3 + 1] / l; prevFwd[i3 + 2] = V[i3 + 2] / l;
 }
 for (let i = 0; i < MAX; i++) {
@@ -772,7 +812,7 @@ function stopHand(keepStatus) {
   handWrap.style.display = 'none';
   if (!keepStatus) hand.status = '꺼짐';
 }
-const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const dist2 = (a, b) => hyp2(a.x - b.x, a.y - b.y);
 // 랜드마크 21개 → 목표점·퍼짐 (외부 테스트에서도 직접 넣을 수 있게 분리)
 function applyHandLandmarks(lm, now = performance.now(), slot = 0, isGhost = false) {
   const H = HANDS[slot];
@@ -842,7 +882,7 @@ function handleHandResult(lms, hd, now) {
   });
   if (lms.length === 2 && want[0] === want[1]) {
     const c = (lm) => ({ x: -(lm[9].x * 2 - 1), y: -(lm[9].y * 2 - 1) });
-    const a = c(lms[0]), d = (H) => Math.hypot(a.x - H.nx, a.y - H.ny);
+    const a = c(lms[0]), d = (H) => hyp2(a.x - H.nx, a.y - H.ny);
     want[0] = d(HANDS[0]) <= d(HANDS[1]) ? 0 : 1; want[1] = 1 - want[0];
   }
   if (lms.length) noteRealHand(now);
@@ -905,6 +945,7 @@ function wave(p) {
 const _st = [0, 0, 0];
 const kD = new Float64Array(16), kJ = new Int32Array(16);
 const NB = new Int32Array(MAX * 16), NBn = new Uint8Array(MAX);
+const candS = new Int32Array(27), candE = new Int32Array(27); // 매 프레임 새로 만들지 않음 (GC 끊김 방지)
 const LT = new Float32Array(129 * 3); // 군무 리더 꼬리 경로 표
 let nbFrame = 0;
 // 이웃 목록을 몇 프레임마다 새로 찾을지 (그 사이엔 저장된 이웃으로 힘만 다시 계산). 4프레임 ≈ 67ms ≈ 찌르레기의 반응 지연
@@ -946,9 +987,9 @@ function knnSearch(i, px, py, pz, vx, vy, vz, v2, K, blindC) {
 // 찌르레기 무리는 평소엔 지면과 나란히 날다가, 선회할 때 무리의 면이 선회 방향으로 기운다 (Ballerini 외 2008)
 const _bn = [0, 1, 0];
 function bankedUp(i, vx, vy, vz, ux, uy, uz) {
-  const sp = Math.hypot(vx, vy, vz) || 1, fx = vx / sp, fy = vy / sp, fz = vz / sp;
+  const sp = hyp3(vx, vy, vz) || 1, fx = vx / sp, fy = vy / sp, fz = vz / sp;
   let rx = fy * uz - fz * uy, ry = fz * ux - fx * uz, rz = fx * uy - fy * ux; // 오른쪽 = 진행 × 위
-  const rl = Math.hypot(rx, ry, rz);
+  const rl = hyp3(rx, ry, rz);
   if (rl < 1e-4) { _bn[0] = ux; _bn[1] = uy; _bn[2] = uz; return; }
   rx /= rl; ry /= rl; rz /= rl;
   const c = Math.cos(bank[i]), sn = Math.sin(bank[i]);
@@ -1098,6 +1139,7 @@ function stepBoids(delta) {
   const upX = _upS.x, upY = _upS.y, upZ = _upS.z;
   const flatU = params.model === 'murmur' ? Math.min(0.5, 0.06 * params.flatten * delta) : 0;
 
+  const _tA = PROF ? performance.now() : 0;
   // ---------- update() ----------
   for (let i = 0; i < n; i++) {
     const i3 = i * 3;
@@ -1105,7 +1147,7 @@ function stepBoids(delta) {
     if (drag) { const k = 1 - drag; vx *= k; vy *= k; vz *= k; }
     // noise: 진행 방향을 임의의 수직 축으로 ±noiseRange 회전 (원본 2D rotate의 3D판)
     if (params.noise) {
-      const sp = Math.hypot(vx, vy, vz);
+      const sp = hyp3(vx, vy, vz);
       // 원본은 매 프레임 새 난수로 꺾어 떨림이 생김 → 개체마다 천천히 떠도는 축(OU 과정)으로 부드럽게 휘어짐
       const th = 0.05 * delta, sg = 0.32 * Math.sqrt(delta);
       NW[i3] += -NW[i3] * th + gauss() * sg; NW[i3 + 1] += -NW[i3 + 1] * th + gauss() * sg; NW[i3 + 2] += -NW[i3 + 2] * th + gauss() * sg;
@@ -1114,7 +1156,7 @@ function stepBoids(delta) {
         const fx = vx / sp, fy = vy / sp, fz = vz / sp;
         const d = ux * fx + uy * fy + uz * fz;
         ux -= d * fx; uy -= d * fy; uz -= d * fz;
-        const ul = Math.hypot(ux, uy, uz);
+        const ul = hyp3(ux, uy, uz);
         const a = Math.min(ul, 2) * noiseRange * 0.35 * delta;
         if (ul > 1e-6) {
           const c = Math.cos(a), s = Math.sin(a) * sp / ul;
@@ -1159,8 +1201,10 @@ function stepBoids(delta) {
     P[i3] = x; P[i3 + 1] = y; P[i3 + 2] = z;
   }
 
+  const _tB = PROF ? performance.now() : 0;
   // ---------- organize() ----------
   organize(n);
+  if (PROF) { prof.up = (prof.up || 0) + _tB - _tA; prof.org = (prof.org || 0) + performance.now() - _tB; }
   const s = params.vision, sqVis = s * s;
   const accuracy = params.accuracyPower >= 10 ? 0 : 2 ** params.accuracyPower;
   const mouseForce = Math.max((maxSpeed * maxForce * (alignment + cohesion + separation + 1)) / 16, 0);
@@ -1199,7 +1243,7 @@ function stepBoids(delta) {
   const hRnd = hand.randomness;
   const cw = choreo.w * params.choreoStrength * choreo.pull, sw = choreo.swirl;
   if (params.model === 'murmur' && params.choreoSplit > 0 && cw > 0.001) buildSheet();
-  const candS = new Int32Array(27), candE = new Int32Array(27);
+  const lnBias = Math.log(bias); // bias^x = exp(x·ln bias): 거듭제곱보다 빠름
   const murmur = params.model === 'murmur';
   nbFrame = (nbFrame + 1) % NB_EVERY;
   const K = Math.max(1, Math.min(16, params.topoK | 0)), sepR = params.sepRadius * sepMul;
@@ -1251,7 +1295,7 @@ function stepBoids(delta) {
         for (let t = 0; t < nk; t++) {
           const j3 = kJ[t] * 3;
           // 정렬: 기존 bodies와 같이 bias^(속도 내적) 가중
-          const b = bias ** Math.min(300, V[j3] * vx + V[j3 + 1] * vy + V[j3 + 2] * vz);
+          const b = Math.exp(lnBias * Math.min(300, V[j3] * vx + V[j3 + 1] * vy + V[j3 + 2] * vz));
           alx += V[j3] * b; aly += V[j3 + 1] * b; alz += V[j3 + 2] * b;
           csx += P[j3]; csy += P[j3 + 1]; csz += P[j3 + 2];
           const d = Math.sqrt(kD[t]);
@@ -1267,7 +1311,7 @@ function stepBoids(delta) {
         steerTo(cdx, cdy, cdz, vx, vy, vz, maxSpeed, maxForce);
         // 응집 세기를 이웃 중심까지의 거리에 비례(최대 1): 안쪽 개체는 이웃이 사방에 있어 약하게,
         // 테두리 개체는 이웃이 한쪽에만 있어 강하게 → 실제 찌르레기처럼 테두리가 더 빽빽해짐
-        const cw2 = cohesion * cohMul * Math.min(1, Math.hypot(cdx, cdy, cdz) / (2 * sepR));
+        const cw2 = cohesion * cohMul * Math.min(1, hyp3(cdx, cdy, cdz) / (2 * sepR));
         accx += _st[0] * cw2; accy += _st[1] * cw2; accz += _st[2] * cw2;
         if (ns > 0) {
           steerTo(spx, spy, spz, vx, vy, vz, maxSpeed, maxForce);
@@ -1313,7 +1357,7 @@ function stepBoids(delta) {
           cnt++;
           const ovx = V[j3], ovy = V[j3 + 1], ovz = V[j3 + 2];
           // 정렬: 이웃 속도 × bias^(속도 내적)
-          const b = bias ** Math.min(300, ovx * vx + ovy * vy + ovz * vz);
+          const b = Math.exp(lnBias * Math.min(300, ovx * vx + ovy * vy + ovz * vz));
           alx += ovx * b; aly += ovy * b; alz += ovz * b;
           // 응집: 이웃 위치 평균
           csx += P[j3]; csy += P[j3 + 1]; csz += P[j3 + 2];
@@ -1358,7 +1402,7 @@ function stepBoids(delta) {
       const lagF = Math.round(hLag[i] * hRnd * Math.min(HTN - 1, H.fill - 1)), o = ((H.head - lagF + HTN) % HTN) * 3;
       const rr = handR * THREE.MathUtils.lerp(0.55, hRad[i] * (0.65 + 0.35 * Math.sin(simT * hF2[i] + hPh2[i])), hRnd);
       const tx = HT[o] + hDir[i3] * rr - px, ty = HT[o + 1] + hDir[i3 + 1] * rr - py, tz = HT[o + 2] + hDir[i3 + 2] * rr - pz;
-      const tl = Math.hypot(tx, ty, tz) || 1;
+      const tl = hyp3(tx, ty, tz) || 1;
       const e = Math.min(1, tl / Math.max(handR * 0.35, 25));
       // 몰입도: 대부분은 리더를 따르지만 가끔씩 놓치고 무리를 따라 흘러갔다가 돌아옴
       const sw2 = Math.sin(simT * hF[i] + hPh[i]);
@@ -1376,10 +1420,10 @@ function stepBoids(delta) {
       sheetAt(i);
       const kSp = 0.025;
       let dx = _sv[0] + (_sp[0] - px) * kSp, dy = _sv[1] + (_sp[1] - py) * kSp, dz = _sv[2] + (_sp[2] - pz) * kSp;
-      const dl = Math.hypot(dx, dy, dz);
+      const dl = hyp3(dx, dy, dz);
       if (dl > maxSpeed) { const q = maxSpeed / dl; dx *= q; dy *= q; dz *= q; }
       let gx = dx - vx, gy = dy - vy, gz = dz - vz;
-      const gl = Math.hypot(gx, gy, gz), lim = maxForce * 2;
+      const gl = hyp3(gx, gy, gz), lim = maxForce * 2;
       if (gl > lim) { const q = lim / gl; gx *= q; gy *= q; gz *= q; }
       accx += gx * cw; accy += gy * cw; accz += gz * cw;
     } else if (cw > 0.001) {
@@ -1397,11 +1441,11 @@ function stepBoids(delta) {
         lx = Math.min(W * 0.92, Math.max(W * 0.08, lx)); ly = Math.min(H * 0.92, Math.max(H * 0.08, ly)); lz = Math.min(D * 0.9, Math.max(D * 0.1, lz));
       }
       const tx = lx - px, ty = ly - py, tz = lz - pz;
-      const tl = Math.hypot(tx, ty, tz) || 1;
+      const tl = hyp3(tx, ty, tz) || 1;
       // 소용돌이 축: 기존 = 화면 축(시뮬레이션 z), 머머레이션 = 하늘의 위 (잠자리 위를 수평으로 선회)
       const ax = murmur ? _upC.x : 0, ay = murmur ? _upC.y : 0, az = murmur ? _upC.z : 1;
       let gx = ay * tz - az * ty, gy = az * tx - ax * tz, gz = ax * ty - ay * tx;
-      const gl = Math.hypot(gx, gy, gz) || 1; gx /= gl; gy /= gl; gz /= gl;
+      const gl = hyp3(gx, gy, gz) || 1; gx /= gl; gy /= gl; gz /= gl;
       // 멀리 있을수록 곧장 모이고, 가까우면 주위를 돈다
       const near = Math.min(1, tl / (Math.min(dims[0], dims[1]) * 0.18));
       const dx = (tx / tl) * near + gx * sw, dy = (ty / tl) * near + gy * sw, dz = (tz / tl) * near + gz * sw;
@@ -1484,9 +1528,9 @@ function flySpawn(kind) {
     mem.forEach((i, j) => { const o = j * 3, u = Math.random() * TAU, v = Math.acos(2 * Math.random() - 1), rr = r0 * Math.cbrt(Math.random());
       offs[o] = rr * Math.sin(v) * Math.cos(u); offs[o + 1] = rr * Math.cos(v) * 0.45; offs[o + 2] = rr * Math.sin(v) * Math.sin(u); });
   } else
-  mem.forEach((i, j) => { const o = j * 3; offs[o] = a[i * 16 + 12] - cx; offs[o + 1] = a[i * 16 + 13] - cy; offs[o + 2] = a[i * 16 + 14] - cz; rad = Math.max(rad, Math.hypot(offs[o], offs[o + 1], offs[o + 2])); });
+  mem.forEach((i, j) => { const o = j * 3; offs[o] = a[i * 16 + 12] - cx; offs[o + 1] = a[i * 16 + 13] - cy; offs[o + 2] = a[i * 16 + 14] - cz; rad = Math.max(rad, hyp3(offs[o], offs[o + 1], offs[o + 2])); });
   // 무리 속 위치에 따라 조금씩 늦게 따라옴 (앞쪽이 먼저, 뒤쪽이 늦게 → 흐르는 띠)
-  mem.forEach((i, j) => (lag[j] = Math.random() * 0.5 + 0.5 * (Math.hypot(offs[j * 3], offs[j * 3 + 1], offs[j * 3 + 2]) / (rad || 1))));
+  mem.forEach((i, j) => (lag[j] = Math.random() * 0.5 + 0.5 * (hyp3(offs[j * 3], offs[j * 3 + 1], offs[j * 3 + 2]) / (rad || 1))));
   camera.updateMatrixWorld();
   const D = camDist(), tH = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)), A = camera.aspect;
   const near = D * fly.near * (0.8 + Math.random() * 0.5);
@@ -1534,7 +1578,7 @@ function flySweep() {
   const c0 = new THREE.Vector3(cx, cy, cz), toCam = camera.position.clone().sub(c0).normalize();
   const offs = new Float32Array(mem.length * 3), lag = new Float32Array(mem.length);
   let rad = 0;
-  mem.forEach((i, j) => { const o = j * 3; offs[o] = a[i * 16 + 12] - cx; offs[o + 1] = a[i * 16 + 13] - cy; offs[o + 2] = a[i * 16 + 14] - cz; rad = Math.max(rad, Math.hypot(offs[o], offs[o + 1], offs[o + 2])); });
+  mem.forEach((i, j) => { const o = j * 3; offs[o] = a[i * 16 + 12] - cx; offs[o + 1] = a[i * 16 + 13] - cy; offs[o + 2] = a[i * 16 + 14] - cz; rad = Math.max(rad, hyp3(offs[o], offs[o + 1], offs[o + 2])); });
   mem.forEach((i, j) => { const o = j * 3, pr = offs[o] * toCam.x + offs[o + 1] * toCam.y + offs[o + 2] * toCam.z;
     lag[j] = THREE.MathUtils.clamp((rad - pr) / (2 * (rad || 1)), 0, 1) * 0.85 + Math.random() * 0.15; });
   const D = camDist(), tH = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)), A = camera.aspect;
@@ -1664,7 +1708,7 @@ function updateInstances(dt) {
     SV[i3] += (V[i3] - SV[i3]) * velK; SV[i3 + 1] += (V[i3 + 1] - SV[i3 + 1]) * velK; SV[i3 + 2] += (V[i3 + 2] - SV[i3 + 2]) * velK;
     const sx = SV[i3], sy = SV[i3 + 1], sz = SV[i3 + 2];
     const vx = rx(sx, sy, sz), vy = ry(sx, sy, sz), vz = rz(sx, sy, sz);
-    const sp = Math.hypot(vx, vy, vz) || 1;
+    const sp = hyp3(vx, vy, vz) || 1;
     const fx = vx / sp, fy = vy / sp, fz = vz / sp;          // 진행 방향 (world)
     const qx = ACC[i3], qy = ACC[i3 + 1], qz = ACC[i3 + 2];  // px/frame²
     const ax = rx(qx, qy, qz), ay = ry(qx, qy, qz), az = rz(qx, qy, qz);
@@ -1696,8 +1740,15 @@ function updateInstances(dt) {
     const lx = (P[i3] - hx) * wpp, ly = (P[i3 + 1] - hy) * wpp, lz = (P[i3 + 2] - hz) * wpp;
     _p.set(rx(lx, ly, lz) + SIM_C.x, ry(lx, ly, lz) + SIM_C.y, rz(lx, ly, lz) + SIM_C.z);
     const fm = flyIdx[i] >= 0 ? flyPose(i, _p, quat[i]) : 1;
-    _m.compose(_p, quat[i], fm === 1 ? _s : _s2.copy(_s).multiplyScalar(fm));
-    _m.toArray(arr, i * 16);
+    { // compose + toArray를 직접 (객체 메서드 호출·임시 행렬 없이 instanceMatrix에 바로 씀)
+      const q = quat[i], x = q._x, y = q._y, z = q._z, w = q._w, sc = params.scale * fm;
+      const x2 = x + x, y2 = y + y, z2 = z + z, xx = x * x2, xy = x * y2, xz = x * z2, yy = y * y2, yz = y * z2, zz = z * z2, wx = w * x2, wy = w * y2, wz = w * z2;
+      const o = i * 16;
+      arr[o] = (1 - (yy + zz)) * sc; arr[o + 1] = (xy + wz) * sc; arr[o + 2] = (xz - wy) * sc; arr[o + 3] = 0;
+      arr[o + 4] = (xy - wz) * sc; arr[o + 5] = (1 - (xx + zz)) * sc; arr[o + 6] = (yz + wx) * sc; arr[o + 7] = 0;
+      arr[o + 8] = (xz + wy) * sc; arr[o + 9] = (yz - wx) * sc; arr[o + 10] = (1 - (xx + yy)) * sc; arr[o + 11] = 0;
+      arr[o + 12] = _p.x; arr[o + 13] = _p.y; arr[o + 14] = _p.z; arr[o + 15] = 1;
+    }
 
     // 날갯짓: 상승·가속할수록 크고 빠르게, 하강할 때는 작게(활공)
     const thrust = THREE.MathUtils.clamp((ax * fx + ay * fy + az * fz) / mf, -1, 1);
@@ -1787,7 +1838,7 @@ function lkPick(px, py, pz, tries, exclude, targetD) {
     const i = (Math.random() * n) | 0;
     if (i === exclude) continue;
     boidW(i, _bp, 0);
-    const d = Math.abs(Math.hypot(_bp[0] - px, _bp[1] - py, _bp[2] - pz) - targetD);
+    const d = Math.abs(hyp3(_bp[0] - px, _bp[1] - py, _bp[2] - pz) - targetD);
     if (d < bd) { bd = d; best = i; }
   }
   return best < 0 ? 0 : best;
@@ -1845,7 +1896,7 @@ function updateLinks(dt) {
           const cand = (Math.random() * n) | 0;
           if (cand === L || hGrp[cand] !== c || hEngA[cand] < 0.5) continue;
           boidW(cand, _bp, 0);
-          const d = Math.abs(Math.hypot(_bp[0] - hx, _bp[1] - hy, _bp[2] - hz) - target);
+          const d = Math.abs(hyp3(_bp[0] - hx, _bp[1] - hy, _bp[2] - hz) - target);
           if (d < bd) { bd = d; best = cand; }
         }
         lkBoid[m] = best < 0 ? (L + 1) % n : best;
@@ -1855,7 +1906,7 @@ function updateLinks(dt) {
       }
       const i = lkBoid[m];
       boidW(i, _bp, 0);
-      const d = Math.hypot(_bp[0] - hx, _bp[1] - hy, _bp[2] - hz);
+      const d = hyp3(_bp[0] - hx, _bp[1] - hy, _bp[2] - hz);
       const inf = hGrp[i] === c ? hEngA[i] : 0; // 다른 리더로 넘어가면 선이 사라짐
       lkInf[m] += (inf - lkInf[m]) * Math.min(1, dt * 4);
       const a = lkEnv(lkLife[m], lkDur[m]) * fall(d) * THREE.MathUtils.smoothstep(lkInf[m], 0.3, 0.8) * op;
@@ -1916,12 +1967,12 @@ function updateRing(dt, c, L, op) {
   ring.position.set(_lw[0], _lw[1], _lw[2]);
   // 화살표 방향 = 리더의 (부드러운) 진행 방향을 화면에 투영
   const M = SIM_M, o = L * 3, sx = SV[o], sy = SV[o + 1], sz = SV[o + 2];
-  const len = Math.hypot(sx, sy, sz);
+  const len = hyp3(sx, sy, sz);
   if (len > 1e-4) {
     _rq.set(M[0] * sx + M[3] * sy + M[6] * sz, M[1] * sx + M[4] * sy + M[7] * sz, M[2] * sx + M[5] * sy + M[8] * sz).multiplyScalar(worldPerPx() * 5 / len);
     _rp.copy(ring.position).project(camera); _rq.add(ring.position).project(camera);
     const res = U.uRes.value;
-    const dx = (_rq.x - _rp.x) * res.x, dy = (_rq.y - _rp.y) * res.y, dl = Math.hypot(dx, dy);
+    const dx = (_rq.x - _rp.x) * res.x, dy = (_rq.y - _rp.y) * res.y, dl = hyp2(dx, dy);
     if (dl > 1e-3) {
       const D = U.uDir.value, k = Math.min(1, dt * 10);
       D.x += (dx / dl - D.x) * k; D.y += (dy / dl - D.y) * k; D.normalize();
@@ -1979,7 +2030,7 @@ function drawDiagram(ctx, W, Hh, dpr, t, dt) {
   ctx.globalAlpha = dA(t, 0.6); ctx.lineWidth = lw; ctx.beginPath();
   for (let i = 0; i < n; i += 11) {
     if (!DOK[i]) continue;
-    const vx = DVX[i], vy = DVY[i], sp = Math.hypot(vx, vy);
+    const vx = DVX[i], vy = DVY[i], sp = hyp2(vx, vy);
     if (sp < 0.2 * dpr) continue;
     const ux = vx / sp, uy = vy / sp, len = Math.min(22 * dpr, 6 * dpr + sp * 4);
     const ex = DSX[i] + ux * len, ey = DSY[i] + uy * len;
@@ -2029,7 +2080,7 @@ function drawStageHands(dt) {
       _skv.set(_lw[0], _lw[1], _lw[2]).project(camera);
       if (_skv.z < 1) {
         const bx = (_skv.x + 1) / 2 * W, by = (1 - _skv.y) / 2 * Hh;
-        const dx = bx - ox, dy = by - oy, d = Math.hypot(dx, dy);
+        const dx = bx - ox, dy = by - oy, d = hyp2(dx, dy);
         if (d > pr * 2 + 1) {
           const ux = dx / d, uy = dy / d;
           sctx.globalAlpha = H.skOp * hand.linkOpacity * gA;
@@ -2285,6 +2336,21 @@ if (location.search.includes('debug')) window.__flock = {
 };
 reassignTypes();
 const clock = new THREE.Clock();
+// 안전장치: 실제 화면이 5초 넘게 계속 50fps 아래면 개체 수를 8%씩 줄임 (최소 3000).
+// 6000마리 중 일부가 흩어진 자리에서 빠지는 것이라 눈에 거의 띄지 않고, 렉이 계속되는 것보다 나음
+const AQ = { slow: 0, frames: 0, sum: 0, min: 3000 };
+function autoQuality(raw) {
+  if (raw <= 0 || raw > 0.25 || document.hidden) return; // 탭 전환·멈춤은 제외
+  AQ.frames++; AQ.sum += raw;
+  if (AQ.sum < 1) return; // 1초마다 판단
+  const fps = AQ.frames / AQ.sum; AQ.frames = 0; AQ.sum = 0;
+  AQ.slow = fps < 50 ? AQ.slow + 1 : 0;
+  if (AQ.slow >= 5 && params.count > AQ.min) {
+    params.count = mesh.count = Math.max(AQ.min, Math.round(params.count * 0.92));
+    AQ.slow = 0;
+    console.info('[flock] 프레임이 낮아 개체 수를 줄임 →', params.count);
+  }
+}
 renderer.setAnimationLoop(() => {
   const raw = clock.getDelta();
   // 탭 전환 등으로 프레임이 크게 끊겨도 튀지 않도록 dt 상한
@@ -2299,6 +2365,7 @@ renderer.setAnimationLoop(() => {
   if (raw > 0) perfInfo.fps += (1 / raw - perfInfo.fps) * 0.05;
   perfInfo.cpuMs += (performance.now() - t0 - perfInfo.cpuMs) * 0.05;
   perfInfo.fpsText = perfInfo.fps.toFixed(0) + ' fps';
+  autoQuality(raw);
   perfInfo.cpuText = perfInfo.cpuMs.toFixed(1) + ' ms (16.7 이하면 60fps)';
 });
 </script>
