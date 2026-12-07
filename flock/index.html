@@ -112,7 +112,7 @@ Object.assign(params, PRESETS[params.model]);
 // =====================================================================
 // Math.hypot는 V8에서 느림 → 단순 제곱근 (값 범위상 넘침 걱정 없음)
 const hyp3 = (a, b, c) => Math.sqrt(a * a + b * b + c * c), hyp2 = (a, b) => Math.sqrt(a * a + b * b);
-const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
+const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, powerPreference: 'high-performance' });
 // 최적화: 기본 렌더 해상도 1배 (레티나 2배는 픽셀 수가 4배). 성능 폴더에서 바꾸면 기억함
 const PR0 = 1; // 렌더 해상도 1배 고정 (메뉴 없음)
 renderer.setPixelRatio(PR0);
